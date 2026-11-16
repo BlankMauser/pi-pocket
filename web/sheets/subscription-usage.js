@@ -3,6 +3,19 @@ import { api, closeSheet } from "../store.js";
 import { html, Loader, Sheet } from "../ui.js";
 const number = (value) =>
     new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value);
+const usd = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+const hasPercent = (window) =>
+    typeof window.usedPercent === "number" && Number.isFinite(window.usedPercent);
+
+export function remainingLabel(window) {
+    if (typeof window.remainingUsd === "number" && Number.isFinite(window.remainingUsd)) {
+        return `${usd.format(window.remainingUsd)} left`;
+    }
+
+    return hasPercent(window)
+        ? `${number(Math.max(0, 100 - window.usedPercent))}% left`
+        : "Allowance not reported";
+}
 const time = (value) =>
     new Date(value).toLocaleString(undefined, {
         month: "short",
@@ -32,6 +45,30 @@ export function resetLabel(value, now = Date.now()) {
 
     return `Resets in ${days ? `${days}d ` : ""}${hours ? `${hours}h ` : ""}${minutes % 60}m`;
 }
+
+/** The Fable cap is a slice of the shared weekly allowance, never an additional allowance. */
+function fableHelp(window) {
+    const allowance = window.allowancePercentOfWeekly;
+    const known =
+        typeof allowance === "number" &&
+        Number.isFinite(allowance) &&
+        allowance >= 0 &&
+        allowance <= 100;
+
+    return known
+        ? `Counts toward the shared weekly limit; Fable can use up to ${number(allowance)}% of it. Whichever limit is reached first applies.`
+        : "Counts toward the shared weekly limit. Whichever limit is reached first applies.";
+}
+
+const windowLabel = (account, window) =>
+    window.id === "seven_day" && account.windows.some((item) => item.id === "seven_day_fable")
+        ? "Weekly · All models"
+        : window.label;
+
+const usedLabel = (window) =>
+    hasPercent(window)
+        ? `${number(window.usedPercent)}%${window.id === "seven_day_fable" ? " of Fable limit" : ""} used`
+        : "Shared model credit";
 
 export function SubscriptionUsageSheet() {
     const [data, setData] = useState(null),
@@ -97,25 +134,46 @@ export function SubscriptionUsageSheet() {
     const cooling = next !== undefined && Number.isFinite(next) && next > now;
 
     return html`<${Sheet} title="Subscription usage" onClose=${closeSheet}>
-        <p class="muted small">Account-wide allowances, including use from other machines. Reset times use this device’s time zone. Checks update every five minutes while this view is open.</p>
-        <div class="subscription-toolbar"><button class="button small" disabled=${loading || cooling} onClick=${load}>${loading ? "Checking…" : "Refresh"}</button>${cooling && html`<span class="muted small">Next check in ${Math.max(1, Math.ceil((next - now) / 60_000))}m</span>`}</div>
+        <p class="muted small">
+            Account-wide allowances, including use from other machines. Reset times use this
+            device’s time zone. Checks update every five minutes while this view is open.
+        </p>
+        <div class="subscription-toolbar">
+            <button class="button small" disabled=${loading || cooling} onClick=${load}>
+                ${loading ? "Checking…" : "Refresh"}</button
+            >${cooling && html`<span class="muted small">Next check in ${Math.max(1, Math.ceil((next - now) / 60_000))}m</span>`}
+        </div>
         ${error && html`<p class="error-box" role="alert">${error}</p>`}
         ${loading && !data && html`<${Loader} label="Checking subscription limits" />`}
-        ${data?.accounts.length === 0 && html`<p class="muted">No Claude or Codex accounts are configured on this server.</p>`}
+        ${data?.accounts.length === 0 && html`<p class="muted">No supported usage accounts are configured on this server.</p>`}
         ${data?.accounts.map(
-            (account) => html`<section class="subscription-account" key=${account.id}>
-            <div class="subscription-heading"><strong>${account.name}</strong><span class="muted small mono">${account.id}</span></div>
-            ${account.checkedAt && html`<p class="muted small">${account.stale ? "Last known usage" : "Checked"} · ${time(account.checkedAt)}</p>`}
-            ${account.message && html`<p class="muted small" role="status">${account.message}</p>`}
-            ${account.windows.map(
-                (window) => html`<div class="subscription-window" key=${window.id}>
-                <div class="subscription-heading"><span>${window.label}</span><span class="mono">${number(Math.max(0, 100 - window.usedPercent))}% left</span></div>
-                <div class="subscription-meter" role="progressbar" aria-label=${`${window.label} used`} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.min(100, window.usedPercent)} aria-valuetext=${`${number(window.usedPercent)}% used${account.stale ? ", last known" : ""}`}><span style=${`width:${Math.min(100, window.usedPercent)}%`}></span></div>
-                <div class="subscription-heading muted small"><span>${number(window.usedPercent)}% used</span><span>${resetLabel(window.resetAt, now)}</span></div>
-                ${window.resetAt && html`<div class="muted small subscription-reset">${time(window.resetAt)}</div>`}
-            </div>`,
+            (account) =>
+                html`<section class="subscription-account" key=${account.id}>
+                    <div class="subscription-heading">
+                        <strong>${account.name}</strong
+                        ><span class="muted small mono">${account.id}</span>
+                    </div>
+                    ${account.checkedAt && html`<p class="muted small">${account.stale ? "Last known usage" : "Checked"} · ${time(account.checkedAt)}</p>`}
+                    ${account.message && html`<p class="muted small" role="status">${account.message}</p>`}
+                    ${account.fableMessage && html`<p class="muted small" role="status">${account.fableMessage}</p>`}
+                    ${account.windows.map(
+                (window) =>
+                    html`<div class="subscription-window" key=${window.id}>
+                        <div class="subscription-heading">
+                            <span>${windowLabel(account, window)}</span
+                            ><span class="mono">${remainingLabel(window)}</span>
+                        </div>
+                        ${hasPercent(window) && html`<div class="subscription-meter" role="progressbar" aria-label=${`${windowLabel(account, window)} used`} aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.min(100, window.usedPercent)} aria-valuetext=${`${usedLabel(window)}${account.stale ? ", last known" : ""}`}><span style=${`width:${Math.min(100, window.usedPercent)}%`}></span></div>`}
+                        <div class="subscription-heading muted small">
+                            <span>${usedLabel(window)}</span
+                            ><span>${resetLabel(window.resetAt, now)}</span>
+                        </div>
+                        ${window.resetAt && html`<div class="muted small subscription-reset">${time(window.resetAt)}</div>`}
+                        ${window.id === "seven_day_fable" && html`<p class="muted small">${fableHelp(window)}</p>`}
+                        ${window.id === "seven_day_fable" && typeof window.usedPercentOfWeekly === "number" && Number.isFinite(window.usedPercentOfWeekly) && window.usedPercentOfWeekly >= 0 && window.usedPercentOfWeekly <= 100 && html`<p class="muted small">Fable usage accounts for ${number(window.usedPercentOfWeekly)}% of the shared weekly limit.</p>`}
+                    </div>`,
             )}
-        </section>`,
+                </section>`,
         )}
     <//>`;
 }
