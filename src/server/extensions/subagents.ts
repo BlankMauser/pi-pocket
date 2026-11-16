@@ -92,8 +92,17 @@ type ReporterInput = {
     /** Stop only the current run, then send in this conversation without withdrawing queued work. */
     interrupt?: boolean;
     requestedBy?: string;
+    /** When the tool sent it (ms), for the follow-up's wait (`followUps.steerAfter`); absent in reporters of older builds. */
+    sentAt?: number;
 };
-type ReporterState = { phase: "deliver" } | { phase: "report"; report?: string };
+/** `delivered`: a steer was placed in a run it did not start, and the parent was told so; the answer is still to come. */
+type ReporterState = { phase: "deliver"; delivered?: true } | { phase: "report"; report?: string };
+
+/**
+ * How long (ms) a follow-up waits in a subagent's queue before it steers the current run instead (owner, 2026-11-16).
+ * An object, so a test can make it short.
+ */
+export const followUps = { steerAfter: 5 * 60_000 };
 
 /** Delivers one message to a subagent, waits for the answer, and reports it to the parent, through `Courier`. */
 function reporterFor(Courier: CourierTask, host: Pick<PocketHost, "notice" | "interruptSubagent">) {
@@ -105,6 +114,9 @@ function reporterFor(Courier: CourierTask, host: Pick<PocketHost, "notice" | "in
             deliver: async (reporter, runtime, context) => {
                 const { name, conversationId, message, followUp, requestedBy, interrupt } =
                     reporter.input;
+                const delivered =
+                    reporter.state.checkpoint.phase === "deliver" &&
+                    reporter.state.checkpoint.delivered === true;
                 const subagent = (await runtime.conversation(conversationId, context))!;
                 const request = {
                     type: "input",
@@ -171,12 +183,54 @@ function reporterFor(Courier: CourierTask, host: Pick<PocketHost, "notice" | "in
                 let withdrawn = false;
                 // The withdrawal under way, if any. It settles the wait below before it can say it withdrew.
                 let withdrawing: Promise<unknown> = Promise.resolve();
-                let settled: Awaited<ReturnType<typeof submission.wait>>;
+                let settled: Awaited<ReturnType<typeof submission.wait>> | "steered";
+
+                // A steer placed in a run another input started: the parent is told at once, not at the run's end.
+                let steered = (): void => {};
+
+                const placed = new Promise<"steered">((resolve) => {
+                    steered = () => resolve("steered");
+                });
+                let promote: ReturnType<typeof setTimeout> | undefined;
+
+                // A follow-up still queued after `followUps.steerAfter` steers the current run at its next pause instead.
+                if (followUp && interrupt !== true) {
+                    const due =
+                        (reporter.input.sentAt ?? Date.now()) + followUps.steerAfter - Date.now();
+
+                    promote = setTimeout(
+                        () => {
+                            runtime
+                                .commit(async (tx) => {
+                                    const inbox = await tx.doc(InboxDoc, conversationId);
+                                    const item = inbox.items.find(
+                                        (each) => each.id === submission.id,
+                                    );
+
+                                    if (item?.mode === "followUp") {
+                                        item.mode = "steer";
+                                    }
+
+                                    return undefined;
+                                }, context)
+                                .catch(() => {});
+                        },
+                        Math.max(0, due),
+                    );
+                }
 
                 try {
                     if (watch !== undefined) {
                         // Once withdrawn it stays so: a later call finds the submission settled, which changes nothing.
                         const strand = async (live: NonNullable<typeof watch>["value"]) => {
+                            if (
+                                !delivered &&
+                                interrupt !== true &&
+                                (live?.run?.inputs.indexOf(submission.id) ?? -1) > 0
+                            ) {
+                                steered();
+                            }
+
                             if (live !== null && live.run === undefined) {
                                 let aborted = false;
 
@@ -259,13 +313,31 @@ function reporterFor(Courier: CourierTask, host: Pick<PocketHost, "notice" | "in
                         });
                     }
 
-                    settled = await submission.wait(context);
+                    settled = await Promise.race([submission.wait(context), placed]);
                 } finally {
+                    clearTimeout(promote);
                     // On every way out, so no watch outlives the phase.
                     await watch?.stop();
                     // Stopping leaves a call under way running. Its reaction to the withdrawal was added first, so it
                     // sets `withdrawn` before this goes on. A failed withdrawal surfaces where it was made.
                     await withdrawing.catch(() => {});
+                }
+
+                // Told once: the phase starts again marked, and waits on for the answer, which reports as before.
+                if (settled === "steered") {
+                    await runtime.commit(async (tx) => {
+                        await post(tx, runtime.conversationId, {
+                            name,
+                            text: `${REPORT_PREFIX}${name} got the message in its current run, no reply needed] Its answer comes in a later report.`,
+                        });
+
+                        return {
+                            status: "running",
+                            checkpoint: { phase: "deliver", delivered: true },
+                        } as const;
+                    }, context);
+
+                    return;
                 }
 
                 // A failure of its model or provider (a sign-in, a model that is gone, a quota): named, with the model.
@@ -348,28 +420,10 @@ function reporterFor(Courier: CourierTask, host: Pick<PocketHost, "notice" | "in
                         )) !== undefined;
 
                     if (report !== undefined && !sentBefore) {
-                        const id = runtime.conversationId;
-                        const state = await tx.doc(SubagentsDoc, id);
-                        // Reads first: a commit reads the tables only before it writes one.
-                        const queued = await queuedBatch(tx, id, state.sending?.request);
-                        const idle = !(await working(tx, state.courier));
-                        const taken = queued === undefined ? [] : (state.sending?.reports ?? []);
-
-                        if (queued !== undefined) {
-                            await unqueue(tx, id, queued);
-                            delete state.sending;
-                        }
-
-                        // Assigned whole: a document keeps its own copy of what is assigned to it.
-                        state.outbox = [
-                            ...taken,
-                            ...(state.outbox ?? []),
-                            { name: reporter.input.name, text: report },
-                        ];
-
-                        if (idle) {
-                            state.courier = await tx.createTask(Courier, null, BACKGROUND);
-                        }
+                        await post(tx, runtime.conversationId, {
+                            name: reporter.input.name,
+                            text: report,
+                        });
                     }
 
                     return { status: "terminal", outcome: { status: "completed", result: null } };
@@ -378,6 +432,35 @@ function reporterFor(Courier: CourierTask, host: Pick<PocketHost, "notice" | "in
         abort: (_reporter, runtime, context) =>
             runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
     });
+
+    /**
+     * Add `pending` to the reports waiting for the courier, and start one when none is at work. One the same as a report
+     * that waits already is dropped: one abort settles every message of its run, and the parent hears of it once.
+     */
+    async function post(tx: Tx, id: ConversationId, pending: PendingReport): Promise<void> {
+        const state = await tx.doc(SubagentsDoc, id);
+        // Reads first: a commit reads the tables only before it writes one.
+        const queued = await queuedBatch(tx, id, state.sending?.request);
+        const idle = !(await working(tx, state.courier));
+        const taken = queued === undefined ? [] : (state.sending?.reports ?? []);
+        const waiting = [...taken, ...(state.outbox ?? [])];
+
+        if (queued !== undefined) {
+            await unqueue(tx, id, queued);
+            delete state.sending;
+        }
+
+        const again = waiting.some(
+            (each) => each.name === pending.name && each.text === pending.text,
+        );
+
+        // Assigned whole: a document keeps its own copy of what is assigned to it.
+        state.outbox = again ? waiting : [...waiting, pending];
+
+        if (idle && state.outbox.length > 0) {
+            state.courier = await tx.createTask(Courier, null, BACKGROUND);
+        }
+    }
 }
 
 /** Tasks of a conversation that run beside its work: its Esc and idle waits do not reach them. */
@@ -1217,6 +1300,7 @@ export default function createSubagents(host: PocketHost, web?: ExtensionWeb) {
                     conversationId,
                     message,
                     followUp: action === "send" && followUp === true,
+                    sentAt: Date.now(),
                     ...(action === "interrupt" ? { interrupt: true } : {}),
                     ...(requestedBy === undefined ? {} : { requestedBy }),
                 };
