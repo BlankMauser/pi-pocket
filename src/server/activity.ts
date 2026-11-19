@@ -39,20 +39,43 @@ function replaceExec(base: ExecutionEnv, exec: ExecutionEnv["exec"]): ExecutionE
     });
 }
 
+/**
+ * Gives the commands a tool call runs the call's id and its agent's model (`POCKET_TOOL_CALL_ID`, `POCKET_MODEL` as
+ * `provider/modelId`): only an agent's commands carry them, so what one starts (a `git commit` hook) can tell an
+ * agent's command from a person's, and say which model it was.
+ */
 export function attributedTool<T extends ToolRegistration>(tool: T): T {
     return {
         ...tool,
         execute: (args, api, context) => {
             const base = api.env;
+            // Read when the first command runs, once for the call.
+            let model: Promise<Record<string, string>> | undefined;
+            const modelEnv = () =>
+                (model ??= (async (): Promise<Record<string, string>> => {
+                    try {
+                        const ref = (await api.agent(context)).model;
+
+                        return ref == null
+                            ? {}
+                            : { POCKET_MODEL: `${ref.provider}/${ref.modelId}` };
+                    } catch {
+                        return {};
+                    }
+                })());
             const env =
                 base === undefined
                     ? undefined
-                    : replaceExec(base, (command, options, ctx) =>
+                    : replaceExec(base, async (command, options, ctx) =>
                           base.exec(
                               command,
                               {
                                   ...options,
-                                  env: { ...options?.env, POCKET_TOOL_CALL_ID: api.callId },
+                                  env: {
+                                      ...options?.env,
+                                      POCKET_TOOL_CALL_ID: api.callId,
+                                      ...(await modelEnv()),
+                                  },
                               },
                               ctx,
                           ),
