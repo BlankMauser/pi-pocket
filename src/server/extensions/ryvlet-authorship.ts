@@ -1,6 +1,7 @@
 /**
  * Reports each file edit Pi makes to `ryvlet-git`, so a Git commit records which lines which model wrote. It does
  * nothing on a machine without `ryvlet-git`. A report that fails or takes too long is dropped: it never fails an edit.
+ * Off until the owner turns it on: each edit then runs one more command on the session's machine.
  */
 import { defineExtension, type ToolRegistration, wrapTool } from "@earendil-works/pi-durable";
 

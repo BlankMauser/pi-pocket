@@ -84,6 +84,8 @@ const OFF_BY_DEFAULT = new Set([
     "anthropic-subscription.ts",
     "session-tags.ts",
     "ask-someone.ts",
+    // Adds a command on the session's machine to every file edit: on once it has been tried there.
+    "ryvlet-authorship.ts",
 ]);
 const TITLES: Record<string, string> = {
     "prompt.ts": "System prompt",

@@ -6,6 +6,7 @@ import {
     modelTexts,
     newSession,
     openApp,
+    owner,
     root,
     say,
     scriptedModel,
@@ -52,6 +53,8 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.sl
     chmodSync(join(binDir, "ryvlet-git"), 0o755);
     process.env.PATH = `${binDir}${delimiter}${path}`;
     app = await openApp(scriptedModel(route), join(root, "authorship-data"));
+    // The module is off until the owner turns it on.
+    await app.setExtensionEnabled(owner(app), "ryvlet-authorship.ts", true);
 });
 
 after(async () => {
