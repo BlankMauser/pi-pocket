@@ -77,8 +77,10 @@ function reported(tool: ToolRegistration): ToolRegistration {
                 // The environment's own folder is the session's, also on another machine.
                 const env = api.env;
 
-                for (const command of env === undefined ? [] : commands) {
-                    await env.exec(command, { timeout: REPORT_TIMEOUT }, context);
+                if (env !== undefined) {
+                    for (const command of commands) {
+                        await env.exec(command, { timeout: REPORT_TIMEOUT }, context);
+                    }
                 }
             } catch {
                 // A report that fails costs that edit's attribution, never the edit.
