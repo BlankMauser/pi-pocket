@@ -12,12 +12,14 @@ import {
     scriptedModel,
 } from "./helpers.ts";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
+
 import { after, before, test } from "node:test";
 import type { FauxResponseStep } from "@earendil-works/pi-ai";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { reportCommands, writtenTexts } from "../src/server/extensions/ryvlet-authorship.ts";
+import { replacedParts, reportCommand } from "../src/server/extensions/ryvlet-authorship.ts";
 
 const binDir = join(root, "authorship-bin");
 const log = join(root, "authorship-calls.log");
@@ -63,30 +65,33 @@ after(async () => {
     cleanUp();
 });
 
-test("the texts of a call are read from the arguments as the model wrote them", () => {
-    assert.deepEqual(writtenTexts("write", { path: "a", content: "all\n" }), ["all\n"]);
+test("the parts of an edit are read from the arguments as the model wrote them", () => {
+    const one = [{ old: "a", new: "b" }];
+
     assert.deepEqual(
-        writtenTexts("edit", { edits: [{ oldText: "a", newText: "b" }, { oldText: "c" }] }),
-        ["b"],
+        replacedParts({ edits: [{ oldText: "a", newText: "b" }, { oldText: "c" }] }),
+        one,
     );
-    assert.deepEqual(writtenTexts("edit", { edits: '[{"oldText":"a","newText":"b"}]' }), ["b"]);
-    assert.deepEqual(writtenTexts("edit", { edits: { oldText: "a", newText: "b" } }), ["b"]);
-    assert.deepEqual(writtenTexts("edit", { oldText: "a", newText: "b" }), ["b"]);
+    assert.deepEqual(replacedParts({ edits: '[{"oldText":"a","newText":"b"}]' }), one);
+    assert.deepEqual(replacedParts({ edits: { oldText: "a", newText: "b" } }), one);
+    assert.deepEqual(replacedParts({ oldText: "a", newText: "b" }), one);
     assert.deepEqual(
-        writtenTexts("edit", {
-            edits: [{ oldText: "a", newText: "b" }],
-            oldText: "c",
-            newText: "d",
-        }),
-        ["b", "d"],
+        replacedParts({ edits: [{ oldText: "a", newText: "b" }], oldText: "c", newText: "d" }),
+        [...one, { old: "c", new: "d" }],
     );
-    assert.deepEqual(writtenTexts("edit", { edits: "not json" }), []);
-    // Nothing to report is no command; each text has its own, so two large ones fit; a quote in a name cannot end
+    assert.deepEqual(replacedParts({ edits: "not json" }), []);
+    // Nothing to report is no command, and a report that no command can take is none; a quote in a name cannot end
     // its word, and `~/` is still the home folder.
-    assert.deepEqual(reportCommands("a", "m", [""]), []);
-    assert.equal(reportCommands("a", "m", ["x".repeat(60_000), "y".repeat(60_000)]).length, 2);
-    assert.match(reportCommands("it's", "m", ["x"])[0]!, /--path 'it'\\''s'; true$/);
-    assert.match(reportCommands("~/a b", "m", ["x"])[0]!, /--path "\$HOME"\/'a b'; true$/);
+    assert.equal(reportCommand("a", "m", "r", { edits: [] }), undefined);
+    const noise = randomBytes(200_000).toString("hex");
+
+    assert.equal(reportCommand("a", "m", "r", { before: null, after: noise }), undefined);
+    assert.ok(reportCommand("a", "m", "r", { before: "x\n".repeat(500_000), after: "y" }));
+    assert.match(reportCommand("it's", "m", "r", { edits: one })!, /--path 'it'\\''s'; true$/);
+    assert.match(
+        reportCommand("~/a b", "m", "r", { edits: one })!,
+        /--run 'r' --path "\$HOME"\/'a b'; true$/,
+    );
 });
 
 test("an edit and a write are reported with the session's model, and commands carry it", async () => {
@@ -109,12 +114,35 @@ test("an edit and a write are reported with the session's model, and commands ca
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as { args: string[]; stdin: string });
-    const spool = ["spool", "--tool", "pi-pocket", "--model", "faux/faux-1", "--path", file];
+    const args = ["edit", "--tool", "pi-pocket", "--model", "faux/faux-1", "--run", String(id)];
 
-    assert.deepEqual(calls, [
-        { args: spool, stdin: "fn one() {}\nfn two() {}\n" },
-        { args: spool, stdin: "fn two() { it's() }" },
-    ]);
+    assert.deepEqual(
+        calls.map((call) => [call.args, JSON.parse(call.stdin)]),
+        [
+            [[...args, "--path", file], { before: null, after: "fn one() {}\nfn two() {}\n" }],
+            [
+                [...args, "--path", file],
+                { edits: [{ old: "fn two() {}", new: "fn two() { it's() }" }] },
+            ],
+        ],
+    );
+
+    // A file that was there: with the text that the write took away.
+    await say(
+        app,
+        id,
+        `call ${JSON.stringify({ tool: "write", path: "lib.rs", content: "fn three() {}\n" })}`,
+    );
+    const last = JSON.parse(readFileSync(log, "utf8").trim().split("\n").at(-1)!) as {
+        args: string[];
+        stdin: string;
+    };
+
+    assert.deepEqual(last.args.slice(-1), ["lib.rs"]);
+    assert.deepEqual(JSON.parse(last.stdin), {
+        before: "fn one() {}\nfn two() { it's() }\n",
+        after: "fn three() {}\n",
+    });
 
     // A failed edit reports nothing, and its error reaches the model as it would without the report.
     await say(
@@ -122,7 +150,7 @@ test("an edit and a write are reported with the session's model, and commands ca
         id,
         `call ${JSON.stringify({ tool: "edit", path: file, edits: [{ oldText: "absent", newText: "x" }] })}`,
     );
-    assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 2);
+    assert.equal(readFileSync(log, "utf8").trim().split("\n").length, 3);
 
     await say(
         app,
