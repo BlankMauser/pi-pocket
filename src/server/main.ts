@@ -17,6 +17,8 @@ import { APP_ROOT, dataDir } from "./config.ts";
 import type { createHandler } from "./http.ts";
 import { restoreMissingNpmPackage } from "./update-state.ts";
 
+import { parseStorageBackend, type StorageBackend } from "./storage/index.ts";
+
 // A resident process can reach recovery even when a stopped package switch left no live folder.
 restoreMissingNpmPackage(APP_ROOT);
 
@@ -35,6 +37,8 @@ function parseArgs(argv: string[]) {
         cwd: process.cwd(),
         data: dataDir(),
         rotateToken: false,
+        storage: parseStorageBackend(process.env.PI_POCKET_STORAGE) as StorageBackend,
+        migrateToMdbx: false,
         keepAliveSeconds: Number(process.env.PI_POCKET_KEEPALIVE_SECONDS?.trim() || 5),
     };
 
@@ -59,11 +63,15 @@ function parseArgs(argv: string[]) {
             options.cwd = resolve(value());
         } else if (arg === "--data") {
             options.data = resolve(value());
+        } else if (arg === "--storage") {
+            options.storage = parseStorageBackend(value());
+        } else if (arg === "--migrate-to-mdbx") {
+            options.migrateToMdbx = true;
         } else if (arg === "--rotate-token") {
             options.rotateToken = true;
         } else if (arg === "--help" || arg === "-h") {
             console.log(
-                "pi-pocket [--host 127.0.0.1] [--port 8787] [--cwd DIR] [--data DIR] [--rotate-token]",
+                "pi-pocket [--host 127.0.0.1] [--port 8787] [--cwd DIR] [--data DIR] [--storage sqlite|sqlite-full|sqlite-group|mdbx|mdbx-nometasync] [--migrate-to-mdbx] [--rotate-token]",
             );
             process.exit(0);
         } else {
@@ -95,6 +103,18 @@ process.env.PI_POCKET_DIR = options.data;
 // --data named a folder that already existed.
 mkdirSync(options.data, { recursive: true, mode: 0o700 });
 chmodSync(options.data, 0o700);
+
+if (options.migrateToMdbx) {
+    const { migrateSqliteToMdbx } = await import("./storage/migrate.ts");
+    const sqlitePath = join(options.data, "pocket.sqlite");
+    const mdbxDir = join(options.data, "pocket.mdbx");
+    const summary = await migrateSqliteToMdbx(sqlitePath, mdbxDir);
+    console.log(
+        `Migrated ${sqlitePath} -> ${mdbxDir}:`,
+        JSON.stringify(summary),
+    );
+    process.exit(0);
+}
 
 /** How long stopping may wait for running work to stop. What is still running then resumes in the next process. */
 const STOP_LIMIT_MS = 10_000;
@@ -211,6 +231,7 @@ const opened = await App.open({
     dataDir: options.data,
     defaultCwd: options.cwd,
     supervised: process.env.PI_POCKET_SUPERVISED === "1",
+    storageBackend: options.storage,
     // For updates of Pi Pocket itself, which restart the server once the new version is in place.
     restart: () => void stop(RESTART_CODE),
 });

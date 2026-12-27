@@ -56,6 +56,13 @@ import { RoutedBrowsers as Browsers } from "./remote-browser.ts";
 import type { BrowserState } from "./browser/page.ts";
 import { Collab, REACTIONS } from "./collab.ts";
 import { ColdStore, coldStoreFromEnv, type ColdOptions } from "./cold-store.ts";
+import {
+    GroupCommitSqliteStorage,
+    MdbxStorage,
+    mdbxVersion,
+    parseStorageBackend,
+    type StorageBackend,
+} from "./storage/index.ts";
 import { Commands } from "./commands.ts";
 import { ExtensionSessions } from "./extension-sessions.ts";
 import { LinkedSessions } from "./linked-sessions.ts";
@@ -378,6 +385,8 @@ export interface OpenOptions {
      * (`PI_POCKET_COLD_STORE_URL`); null is none. Tests give a fake one.
      */
     coldStore?: ColdOptions | null;
+    /** Storage engine backend (`--storage` / `PI_POCKET_STORAGE`). Defaults to `sqlite`. */
+    storageBackend?: StorageBackend;
 }
 
 export class PocketApp {
@@ -533,12 +542,22 @@ export class PocketApp {
      */
     readonly #modelProviders = new Map<string, { token: symbol; config: ProviderConfig }[]>();
     readonly #home: string;
+    readonly #storageBackend: StorageBackend;
+    #storageStats:
+        | (() => { syncs: number; groupCommits: number; batchesCommitted: number })
+        | undefined;
     /** The clock durable work runs by. */
     readonly now: () => number;
+
+    storageStats(): { syncs: number; groupCommits: number; batchesCommitted: number } | undefined {
+        return this.#storageStats?.();
+    }
 
     private constructor(options: OpenOptions) {
         this.#configureModels = options.configureModels;
         this.#home = options.home ?? (process.env.HOME || homedir());
+        this.#storageBackend =
+            options.storageBackend ?? parseStorageBackend(process.env.PI_POCKET_STORAGE);
         this.now = options.now ?? Date.now;
         this.dataDir = options.dataDir;
         this.defaultCwd = options.defaultCwd;
@@ -1069,15 +1088,53 @@ export class PocketApp {
         await this.#themeDefaultStillHere();
         await this.loader.loadAll();
 
-        const path = join(this.dataDir, "pocket.sqlite");
-        // As `openNodeSqliteStorage` opens it, keeping the database: the cold store writes on the same connection.
-        const database = await openNodeSqliteDatabase(path);
-        const storage = await SqliteStorage.open(database);
-        // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
-        const watched = this.cold.guard(storage);
+        let storage: Storage;
+        let watched: Storage;
+        if (this.#storageBackend === "mdbx" || this.#storageBackend === "mdbx-nometasync") {
+            const syncMode = this.#storageBackend === "mdbx-nometasync" ? "nometasync" : "durable";
+            const mdbxDir = join(this.dataDir, "pocket.mdbx");
+            const mdbx = await MdbxStorage.open(mdbxDir, { syncMode });
+            storage = mdbx;
+            this.#storageStats = () => mdbx.stats();
+            watched = storage;
+            this.#openingStorage = watched;
+            this.#log(
+                `Storage: ${this.#storageBackend} (libmdbx ${mdbxVersion()}, ${syncMode}, off-thread group commit) at ${mdbxDir}`,
+            );
+            if (this.#coldOptions !== undefined) {
+                this.#log(
+                    "Cold store is disabled with --storage mdbx (cold store currently reads SQLite directly).",
+                );
+            }
+        } else if (this.#storageBackend === "sqlite-group") {
+            const path = join(this.dataDir, "pocket.sqlite");
+            const sqg = await GroupCommitSqliteStorage.open(path, { syncMode: "FULL" });
+            storage = sqg;
+            this.#storageStats = () => sqg.stats();
+            watched = storage;
+            this.#openingStorage = watched;
+            this.#log(
+                `Storage: sqlite-group (WAL, synchronous=FULL, off-thread group commit + unblocked reader) at ${path}`,
+            );
+            if (this.#coldOptions !== undefined) {
+                this.#log(
+                    "Cold store is disabled with --storage sqlite-group (cold store shares the main-thread SQLite handle).",
+                );
+            }
+        } else {
+            const path = join(this.dataDir, "pocket.sqlite");
+            // As `openNodeSqliteStorage` opens it, keeping the database: the cold store writes on the same connection.
+            const database = await openNodeSqliteDatabase(path);
+            if (this.#storageBackend === "sqlite-full") {
+                await database.exec("PRAGMA synchronous = FULL");
+            }
+            storage = await SqliteStorage.open(database);
+            // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
+            watched = this.cold.guard(storage);
 
-        this.#openingStorage = watched;
-        await this.cold.open(database, path, this.#coldOptions);
+            this.#openingStorage = watched;
+            await this.cold.open(database, path, this.#coldOptions);
+        }
         this.harness = await Harness.open(
             watched,
             {
