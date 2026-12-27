@@ -46,13 +46,23 @@ import {
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
-import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { openNodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { Alerts } from "./alerts.ts";
 import { Attribution, type Missing } from "./attribution.ts";
+import { BaarkWatches } from "./baark-watches.ts";
 import { RoutedBrowsers as Browsers } from "./remote-browser.ts";
 import type { BrowserState } from "./browser/page.ts";
 import { Collab, REACTIONS } from "./collab.ts";
+import { ColdStore, coldStoreFromEnv, type ColdOptions } from "./cold-store.ts";
+import {
+    GroupCommitSqliteStorage,
+    MdbxStorage,
+    mdbxVersion,
+    parseStorageBackend,
+    type StorageBackend,
+} from "./storage/index.ts";
 import { Commands } from "./commands.ts";
 import { ExtensionSessions } from "./extension-sessions.ts";
 import { LinkedSessions } from "./linked-sessions.ts";
@@ -122,6 +132,7 @@ import { BASE_THEME, Themes } from "./themes.ts";
 import { THEME_ID } from "./themes/format.ts";
 import { LimitGate, type LimitTuning } from "./limit-gate.ts";
 import { CacheKeeper } from "./cache-keeper.ts";
+import { installPayloadGuard, parseMaxRequestBytes } from "./payload-guard.ts";
 import { measureModelStreams } from "./timing.ts";
 import { Providers } from "./providers.ts";
 import { CustomProviders } from "./custom-providers.ts";
@@ -370,6 +381,18 @@ export interface OpenOptions {
     restart?: () => void;
     /** Where Pi Pocket's own code is, for its updates; tests give a checkout of their own. */
     appRoot?: string;
+    /**
+     * The cold store finished subagents' entries move to (`cold-store.ts`). Undefined reads the environment
+     * (`PI_POCKET_COLD_STORE_URL`); null is none. Tests give a fake one.
+     */
+    coldStore?: ColdOptions | null;
+    /** Storage engine backend (`--storage` / `PI_POCKET_STORAGE`). Defaults to `sqlite`. */
+    storageBackend?: StorageBackend;
+    /**
+     * Outbound model request serialized payload ceiling in bytes (`PI_POCKET_MAX_REQUEST_BYTES`).
+     * Undefined uses `DEFAULT_MAX_REQUEST_BYTES` capped by `model.inputLimits.maxRequestBytes`.
+     */
+    maxRequestBytes?: number;
 }
 
 export class PocketApp {
@@ -423,6 +446,16 @@ export class PocketApp {
     readonly workers = new Workers(() => this.dataDir);
     /** The conversation's stored history, as people read it. */
     readonly transcripts = new Transcripts(this);
+    /** Finished subagents' entries, moved to a cold store and brought back when someone needs them (`cold-store.ts`). */
+    readonly cold = new ColdStore({
+        parentOf: (id) => this.parentOf(id),
+        hasRoom: (id) => this.#rooms.has(id),
+        isBusy: (id) => this.isBusy(id),
+        subagents: async (id) => this.harness.snapshot(SubagentsDoc, id, context),
+        log: (line) => this.#log(line),
+        now: () => this.now(),
+    });
+    readonly #coldOptions: ColdOptions | undefined;
     /** Pi's sessions from the terminal, which the owner can continue here. */
     readonly piSessions = new PiSessions(this);
     /** PiP, the owner's assistant: its conversation, what its tools do, and the follows that report to it. */
@@ -433,6 +466,8 @@ export class PocketApp {
     readonly watches = new Watches(this);
     /** PiP's standing orders on GitHub repositories: what happens there goes to PiP or a session (`repo-watches.ts`). */
     readonly repoWatches = new RepoWatches(this);
+    /** Watches of Baark node feeds and Sentinel/workflow runs (`baark-watches.ts`). */
+    readonly baarkWatches = new BaarkWatches(this);
     /** Webhooks: addresses other services post to, each a message to a session or PiP (`hooks.ts`). */
     readonly hooks = new Hooks(this);
     /** Lessons Pi keeps across sessions, for a project or everywhere. */
@@ -513,12 +548,22 @@ export class PocketApp {
      */
     readonly #modelProviders = new Map<string, { token: symbol; config: ProviderConfig }[]>();
     readonly #home: string;
+    readonly #storageBackend: StorageBackend;
+    readonly #maxRequestBytes: number | undefined;
+    #storageStats:
+        (() => { syncs: number; groupCommits: number; batchesCommitted: number }) | undefined;
     /** The clock durable work runs by. */
     readonly now: () => number;
+
+    storageStats(): { syncs: number; groupCommits: number; batchesCommitted: number } | undefined {
+        return this.#storageStats?.();
+    }
 
     private constructor(options: OpenOptions) {
         this.#configureModels = options.configureModels;
         this.#home = options.home ?? (process.env.HOME || homedir());
+        this.#storageBackend =
+            options.storageBackend ?? parseStorageBackend(process.env.PI_POCKET_STORAGE);
         this.now = options.now ?? Date.now;
         this.dataDir = options.dataDir;
         this.defaultCwd = options.defaultCwd;
@@ -542,6 +587,16 @@ export class PocketApp {
         this.config = new ConfigStore(options.dataDir);
         this.#lockFile = join(options.dataDir, "harness.lock");
         this.#log = options.log ?? ((line) => console.log(line));
+        this.#maxRequestBytes =
+            options.maxRequestBytes ??
+            parseMaxRequestBytes(process.env.PI_POCKET_MAX_REQUEST_BYTES, (line) =>
+                this.#log(line),
+            );
+        // Now, before anything starts a child process: the key leaves this process's environment as it is read.
+        this.#coldOptions =
+            options.coldStore !== undefined
+                ? (options.coldStore ?? undefined)
+                : this.#coldFromEnv();
         this.cacheKeeper = new CacheKeeper({
             log: (line) => this.#log(line),
             conversationOf: (sessionId) => this.#conversationOfSession(sessionId),
@@ -801,6 +856,26 @@ export class PocketApp {
         this.#log(line);
     }
 
+    /** The cold store from the environment; a setting that is wrong leaves it off. */
+    #coldFromEnv(): ColdOptions | undefined {
+        try {
+            const settings = coldStoreFromEnv();
+
+            if (settings?.keyFrom === "environment") {
+                // Never the key itself.
+                this.#log(
+                    "Cold store: its key came from PI_POCKET_COLD_STORE_KEY. It is out of this process's environment now, but stays readable in /proc/<pid>/environ for as long as the server runs: use PI_POCKET_COLD_STORE_KEY_FILE.",
+                );
+            }
+
+            return settings;
+        } catch (error) {
+            this.#log(`The cold store is off: ${describe(error)}`);
+
+            return undefined;
+        }
+    }
+
     static async open(options: OpenOptions): Promise<PocketApp> {
         const app = new PocketApp(options);
 
@@ -848,8 +923,13 @@ export class PocketApp {
         measureModelStreams(this.models);
         // Outside the timing wrapper: each attempt is timed on its own, not the wait before it.
         this.limits.install(this.models);
-        // Outermost: it sees each real request finish, and replays it through the wrappers below.
+        // Sees each real request finish, and replays it through the wrappers below.
         this.cacheKeeper.install(this.models);
+        // Outermost: bounds outbound request payload bytes before CacheKeeper retains context or LimitGate retries.
+        installPayloadGuard(this.models, {
+            ...(this.#maxRequestBytes === undefined ? {} : { maxBytes: this.#maxRequestBytes }),
+            log: (line) => this.#log(line),
+        });
         await this.models.getAvailable().catch(() => []);
         this.providers.watchConfig();
 
@@ -937,6 +1017,9 @@ export class PocketApp {
             requesterOf: (conversationId) => this.attribution.requesterOf(conversationId),
             interruptSubagent: (source, target, reporterId) =>
                 this.interruptSubagent(source, target, reporterId),
+            warmSubagent: async (id) => {
+                await this.cold.warm(id);
+            },
             machineActivity: (source, machineId) => this.machineActivity(source, machineId),
             roleOf: (personId) => this.config.userById(personId)?.role,
             on: (event, listener) => this.events.on(event, listener),
@@ -975,6 +1058,8 @@ export class PocketApp {
                     .tools()
                     .map(({ tool }) => tool.name),
         };
+
+        Object.assign(host, { baarkWatches: this.baarkWatches });
 
         this.#registry = registry;
         const dropIn = join(this.dataDir, "extensions");
@@ -1019,11 +1104,56 @@ export class PocketApp {
         await this.#themeDefaultStillHere();
         await this.loader.loadAll();
 
-        const storage = await openNodeSqliteStorage(join(this.dataDir, "pocket.sqlite"));
+        let storage: Storage;
+        let watched: Storage;
 
-        this.#openingStorage = storage;
+        if (this.#storageBackend === "mdbx" || this.#storageBackend === "mdbx-nometasync") {
+            const syncMode = this.#storageBackend === "mdbx-nometasync" ? "nometasync" : "durable";
+            const mdbxDir = join(this.dataDir, "pocket.mdbx");
+            const mdbx = await MdbxStorage.open(mdbxDir, { syncMode });
+
+            storage = mdbx;
+            this.#storageStats = () => mdbx.stats();
+            watched = storage;
+            this.#openingStorage = watched;
+            this.#log(
+                `Storage: ${this.#storageBackend} (libmdbx ${mdbxVersion()}, ${syncMode}, off-thread group commit) at ${mdbxDir}`,
+            );
+
+            if (this.#coldOptions !== undefined) {
+                this.#log(
+                    "Cold store is disabled with --storage mdbx (cold store currently reads SQLite directly).",
+                );
+            }
+        } else if (this.#storageBackend === "sqlite-group") {
+            const path = join(this.dataDir, "pocket.sqlite");
+            const sqg = await GroupCommitSqliteStorage.open(path, { syncMode: "FULL" });
+
+            storage = sqg;
+            this.#storageStats = () => sqg.stats();
+            // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
+            watched = this.cold.guard(storage);
+            this.#openingStorage = watched;
+            await this.cold.open(sqg.database, path, this.#coldOptions);
+        } else {
+            const path = join(this.dataDir, "pocket.sqlite");
+            // As `openNodeSqliteStorage` opens it, keeping the database: the cold store writes on the same connection.
+            const database = await openNodeSqliteDatabase(path);
+
+            if (this.#storageBackend === "sqlite-full") {
+                await database.exec("PRAGMA synchronous = FULL");
+            }
+
+            storage = await SqliteStorage.open(database);
+            // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
+            watched = this.cold.guard(storage);
+
+            this.#openingStorage = watched;
+            await this.cold.open(database, path, this.#coldOptions);
+        }
+
         this.harness = await Harness.open(
-            storage,
+            watched,
             {
                 models: this.models,
                 registry,
@@ -2747,6 +2877,9 @@ export class PocketApp {
 
         if (pending === undefined) {
             pending = (async () => {
+                // Before the room reads its view: entries in the cold store come back first.
+                await this.cold.warm(id);
+
                 const conversation = await this.harness.conversation(id, context);
 
                 if (conversation === undefined) {
@@ -3245,8 +3378,13 @@ export class PocketApp {
         );
     }
 
-    /** A conversation's handle; 404 when it does not exist. */
+    /**
+     * A conversation's handle; 404 when it does not exist. Its entries are here first: a subagent's that went to the
+     * cold store come back, or this fails with a 503 for this conversation alone.
+     */
     async conversation(id: ConversationId): Promise<Conversation> {
+        await this.cold.warm(id);
+
         const conversation = await this.harness.conversation(id, context);
 
         if (conversation === undefined) {
@@ -4445,6 +4583,8 @@ export class PocketApp {
                 }),
             ]);
             clearTimeout(limit);
+            // Before the storage: a pass stops at its next step, which leaves every conversation whole or cold.
+            await this.cold.close();
             let storageClosed = false;
 
             try {

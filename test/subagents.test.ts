@@ -475,16 +475,29 @@ test("reports taken out of the queue by something other than a person go again, 
     const id = await orchestrate({ spawn: ["again-a", "again-b"], rounds: 1, sleep: 8 });
 
     await until(
-        async () => (await queued(id)) === 1,
+        async () => (await queued(id)) === 1 && (await held(id)).waiting === 2,
         "the reports in the busy parent's queue",
         15_000,
     );
-    // Not Stop: the run ends as Pi Durable ends it, which withdraws what waits. The courier sends them again; as
-    // anything queued while a run ends, they go to Pi with the next message.
+    // Not Stop: the run ends as Pi Durable ends it, which withdraws what waits. The courier sends them again:
+    // if the resend lands while the run is still ending, it waits in the queue for the next message; if the run
+    // already finished ending before the resend commits (e.g. under synchronous=FULL), it starts a turn at once.
     await (await app.harness.conversation(id, context))!.abort(context);
     await until(
-        async () => !app.isBusy(id) && (await queued(id)) === 1 && (await held(id)).waiting === 2,
-        "sent again, waiting",
+        async () => {
+            if (app.isBusy(id)) {
+                return false;
+            }
+
+            const already = await delivered(id);
+
+            if (already["again-a"] === 1 && already["again-b"] === 1) {
+                return true;
+            }
+
+            return (await queued(id)) === 1 && (await held(id)).waiting === 2;
+        },
+        "sent again, waiting or delivered",
         15_000,
     );
     await app.commands.submit(id, owner(app), { text: "and then?", requestId: `next-${id}` });
@@ -498,6 +511,10 @@ test("reports taken out of the queue by something other than a person go again, 
         15_000,
     );
     assert.deepEqual(await delivered(id), { "again-a": 1, "again-b": 1 });
+    assert.ok(
+        ((await app.harness.snapshot(SubagentsDoc, id, context))?.batches ?? 0) >= 2,
+        "courier re-sent a second batch after withdrawal",
+    );
 });
 
 test("a subagent's conversation shows what it cost itself, not its session's spend or limit", async () => {
