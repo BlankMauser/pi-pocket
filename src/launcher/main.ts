@@ -586,6 +586,10 @@ function startServer(first: boolean): void {
         options.data,
     ];
 
+    if (options.storage !== undefined) {
+        args.push("--storage", options.storage);
+    }
+
     if (first && options.rotateToken) {
         args.push("--rotate-token");
     }

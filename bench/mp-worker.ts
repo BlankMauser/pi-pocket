@@ -17,14 +17,18 @@ const mode = process.argv[2];
 
 function u64be(n: number): Buffer {
     const b = Buffer.allocUnsafe(8);
+
     b.writeBigUInt64BE(BigInt(n), 0);
+
     return b;
 }
 
 function u64pair(a: number, b: number): Buffer {
     const buf = Buffer.allocUnsafe(16);
+
     buf.writeBigUInt64BE(BigInt(a), 0);
     buf.writeBigUInt64BE(BigInt(b), 8);
+
     return buf;
 }
 
@@ -41,6 +45,7 @@ if (mode === "crash-writer") {
 
     // Ensure root conversation exists
     const existing = await storage.conversation(ROOT_CONVERSATION_ID, ctx);
+
     if (existing === undefined) {
         await commitWrites(
             storage,
@@ -50,8 +55,10 @@ if (mode === "crash-writer") {
     }
 
     const payload = "p".repeat(384);
+
     for (let i = 0; i < count; i++) {
         const id = await storage.mintId<EntryId>();
+
         await commitWrites(
             storage,
             [
@@ -70,6 +77,7 @@ if (mode === "crash-writer") {
         // Synchronous flush of stdout so parent sees ACK strictly after durable commit returned
         process.stdout.write(`ACK ${id}\n`);
     }
+
     await storage.close(ctx);
     process.exit(0);
 } else if (mode === "mp-writer" || mode === "mp-reader") {
@@ -86,6 +94,7 @@ if (mode === "crash-writer") {
 
     if (engine === "sqlite-full" || engine === "sqlite-normal") {
         const db = new DatabaseSync(targetPath, { timeout: 10_000 });
+
         db.exec("PRAGMA journal_mode = WAL");
         db.exec(`PRAGMA synchronous = ${engine === "sqlite-full" ? "FULL" : "NORMAL"}`);
         db.exec("PRAGMA busy_timeout = 10000");
@@ -99,10 +108,12 @@ if (mode === "crash-writer") {
                 role: "assistant",
                 text: "x".repeat(420),
             });
+
             for (let i = 0; i < txns; i++) {
                 const id = workerId * 1_000_000 + i + 1;
                 const t0 = performance.now();
                 let done = false;
+
                 for (let attempt = 0; attempt < 50; attempt++) {
                     try {
                         db.exec("BEGIN IMMEDIATE");
@@ -116,30 +127,36 @@ if (mode === "crash-writer") {
                         } catch {
                             // ignore
                         }
+
                         const msg = err instanceof Error ? err.message : String(err);
+
                         if (msg.includes("locked") || msg.includes("busy")) {
                             busyRetries++;
                             continue;
                         }
+
                         errors++;
                         break;
                     }
                 }
+
                 const dtUs = (performance.now() - t0) * 1000;
+
                 if (done) {
                     latenciesUs.push(dtUs);
                     completed++;
                 }
             }
         } else {
-            const sel = db.prepare(
-                "SELECT id, payload FROM mp_entries ORDER BY id DESC LIMIT 50",
-            );
+            const sel = db.prepare("SELECT id, payload FROM mp_entries ORDER BY id DESC LIMIT 50");
             const { existsSync } = await import("node:fs");
+
             while (!existsSync(stopFile)) {
                 const t0 = performance.now();
+
                 try {
                     const rows = sel.all();
+
                     void rows.length;
                     latenciesUs.push((performance.now() - t0) * 1000);
                     completed++;
@@ -148,12 +165,18 @@ if (mode === "crash-writer") {
                 }
             }
         }
+
         db.close();
     } else {
         const req = createRequire(import.meta.url);
         const here = dirname(fileURLToPath(import.meta.url));
         const native = req(join(here, "../native/mdbx-node/mdbx_native.node")) as {
-            open(dir: string, syncMode?: number, maxReaders?: number, sizeUpperMb?: number): unknown;
+            open(
+                dir: string,
+                syncMode?: number,
+                maxReaders?: number,
+                sizeUpperMb?: number,
+            ): unknown;
             close(handle: unknown): void;
             scan(
                 handle: unknown,
@@ -182,9 +205,11 @@ if (mode === "crash-writer") {
                 }),
                 "utf8",
             );
+
             for (let i = 0; i < txns; i++) {
                 const id = workerId * 1_000_000 + i + 1;
                 const t0 = performance.now();
+
                 try {
                     native.commitOpsSync(handle, [
                         { dbi: DBI_ENTRIES, op: 0, key: u64be(id), value: payloadBuf },
@@ -203,10 +228,13 @@ if (mode === "crash-writer") {
             }
         } else {
             const { existsSync } = await import("node:fs");
+
             while (!existsSync(stopFile)) {
                 const t0 = performance.now();
+
                 try {
                     const rows = native.scan(handle, DBI_ENTRIES, null, null, true, 50);
+
                     void rows.length;
                     latenciesUs.push((performance.now() - t0) * 1000);
                     completed++;
@@ -215,6 +243,7 @@ if (mode === "crash-writer") {
                 }
             }
         }
+
         native.close(handle);
     }
 

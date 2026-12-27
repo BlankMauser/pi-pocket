@@ -111,11 +111,16 @@ interface NativeMdbx {
 let cachedNative: NativeMdbx | undefined;
 
 export function loadNativeMdbx(): NativeMdbx {
-    if (cachedNative !== undefined) return cachedNative;
+    if (cachedNative !== undefined) {
+        return cachedNative;
+    }
+
     const here = dirname(fileURLToPath(import.meta.url));
     const addonPath = join(here, "..", "..", "..", "native", "mdbx-node", "mdbx_native.node");
     const require = createRequire(import.meta.url);
+
     cachedNative = require(addonPath) as NativeMdbx;
+
     return cachedNative;
 }
 
@@ -128,7 +133,9 @@ const MAX_SAFE_U64 = BigInt(Number.MAX_SAFE_INTEGER);
 
 function u64be(n: number): Buffer {
     const b = Buffer.allocUnsafe(8);
+
     b.writeBigUInt64BE(BigInt(n), 0);
+
     return b;
 }
 
@@ -138,8 +145,10 @@ function readU64be(b: Buffer, offset = 0): number {
 
 function u64pair(a: number, b: number): Buffer {
     const out = Buffer.allocUnsafe(16);
+
     out.writeBigUInt64BE(BigInt(a), 0);
     out.writeBigUInt64BE(BigInt(b), 8);
+
     return out;
 }
 
@@ -177,49 +186,59 @@ function scopeKey(scope: DocumentRecord["scope"]): string {
 function addressKey(address: DocumentAddress): string {
     const family = address.key === undefined ? 0 : 1;
     const keyVal = encodeIndexed(address.key ?? "");
+
     return JSON.stringify([encodeIndexed(address.kind), scopeKey(address.scope), family, keyVal]);
 }
 
 function docAddrKeyBuf(addrKey: string, createdAt: number, id: number): Buffer {
     const prefix = Buffer.from(addrKey, "utf8");
     const out = Buffer.allocUnsafe(prefix.length + 1 + 16);
+
     prefix.copy(out, 0);
     out[prefix.length] = 0;
     out.writeBigUInt64BE(BigInt(createdAt), prefix.length + 1);
     out.writeBigUInt64BE(BigInt(id), prefix.length + 9);
+
     return out;
 }
 
 function docAddrBounds(addrKey: string): { lo: Buffer; hi: Buffer } {
     const prefix = Buffer.from(addrKey, "utf8");
     const lo = Buffer.allocUnsafe(prefix.length + 1 + 16);
+
     prefix.copy(lo, 0);
     lo[prefix.length] = 0;
     lo.writeBigUInt64BE(0n, prefix.length + 1);
     lo.writeBigUInt64BE(0n, prefix.length + 9);
 
     const hi = Buffer.allocUnsafe(prefix.length + 1 + 16);
+
     prefix.copy(hi, 0);
     hi[prefix.length] = 0;
     hi.writeBigUInt64BE(MAX_SAFE_U64, prefix.length + 1);
     hi.writeBigUInt64BE(MAX_SAFE_U64, prefix.length + 9);
+
     return { lo, hi };
 }
 
 function docScopeKeyBuf(scope: DocumentRecord["scope"], id: number): Buffer {
     const prefix = Buffer.from(scopeKey(scope), "utf8");
     const out = Buffer.allocUnsafe(prefix.length + 1 + 8);
+
     prefix.copy(out, 0);
     out[prefix.length] = 0;
     out.writeBigUInt64BE(BigInt(id), prefix.length + 1);
+
     return out;
 }
 
 function subReqKeyBuf(conversationId: number, requestId: string): Buffer {
     const req = Buffer.from(encodeIndexed(requestId), "utf8");
     const out = Buffer.allocUnsafe(8 + req.length);
+
     out.writeBigUInt64BE(BigInt(conversationId), 0);
     req.copy(out, 8);
+
     return out;
 }
 
@@ -230,13 +249,18 @@ function encodeDocRev(content: DocumentContent): Buffer {
             : JSON.stringify({ kind: "delta", version: content.version, content: content.ops });
     const jsonBuf = Buffer.from(payload, "utf8");
     const out = Buffer.allocUnsafe(1 + jsonBuf.length);
+
     out[0] = content.kind === "base" ? 0 : 1;
     jsonBuf.copy(out, 1);
+
     return out;
 }
 
 function isAliveAt(record: DocumentRecord, at: DocumentPoint): boolean {
-    if (at === "current") return record.retiredAt === undefined;
+    if (at === "current") {
+        return record.retiredAt === undefined;
+    }
+
     return record.createdAt <= at && (record.retiredAt === undefined || at < record.retiredAt);
 }
 
@@ -252,32 +276,44 @@ function scanStart(
     if (requested !== undefined && requested !== "ascending" && requested !== "descending") {
         throw new StorageRequestError(`Invalid scan order: ${String(requested)}`);
     }
+
     if (cursor === undefined) {
         return { order: requested ?? fallback, after: undefined };
     }
+
     const after = cursor.after;
     const stored = cursor.order;
+
     if (typeof after !== "number" || !Number.isSafeInteger(after)) {
         throw new StorageRequestError("Invalid storage cursor");
     }
+
     if (stored !== undefined && stored !== "ascending" && stored !== "descending") {
         throw new StorageRequestError("Invalid storage cursor");
     }
+
     const order = (stored as ScanOrder | undefined) ?? fallback;
+
     if (requested !== undefined && requested !== order) {
         throw new StorageRequestError(
             `The cursor continues a ${order} scan; the query asks for ${requested}`,
         );
     }
+
     return { order, after };
 }
 
 function cursorId(cursor: Cursor | undefined): number | undefined {
     const after = cursor?.after;
-    if (after === undefined) return undefined;
+
+    if (after === undefined) {
+        return undefined;
+    }
+
     if (typeof after !== "number" || !Number.isSafeInteger(after)) {
         throw new StorageRequestError("Invalid storage cursor");
     }
+
     return after;
 }
 
@@ -287,8 +323,13 @@ function makePage<T extends { readonly id: number }>(
     order: ScanOrder = "ascending",
 ): Page<T, Cursor> {
     const items = values.slice(0, limit);
-    if (values.length <= limit) return { items };
+
+    if (values.length <= limit) {
+        return { items };
+    }
+
     const last = items[items.length - 1]!;
+
     return { items, next: { after: last.id, order } };
 }
 
@@ -386,13 +427,21 @@ export class MdbxStorage implements Storage {
         const native = loadNativeMdbx();
         const modeNum =
             options.syncMode === "nometasync" ? 1 : options.syncMode === "safenosync" ? 2 : 0;
-        const handle = native.open(dir, modeNum, options.maxReaders ?? 512, options.sizeUpperMb ?? 4096);
+        const handle = native.open(
+            dir,
+            modeNum,
+            options.maxReaders ?? 512,
+            options.sizeUpperMb ?? 4096,
+        );
+
         try {
             const metaBuf = native.get(handle, DBI_META, META_KEY);
             let nextId = 2;
             let nextSeq = 1;
+
             if (metaBuf !== undefined) {
                 const m = parseJsonBuf<{ nextId: number; nextSeq: number }>(metaBuf);
+
                 nextId = m.nextId;
                 nextSeq = m.nextSeq;
             } else {
@@ -405,6 +454,7 @@ export class MdbxStorage implements Storage {
                     },
                 ]);
             }
+
             return new MdbxStorage(native, handle, dir, nextId, nextSeq);
         } catch (error) {
             try {
@@ -412,6 +462,7 @@ export class MdbxStorage implements Storage {
             } catch {
                 // Preserve original error
             }
+
             throw error;
         }
     }
@@ -437,6 +488,7 @@ export class MdbxStorage implements Storage {
         _context: Context,
     ): Promise<CommitResult> {
         this.#assertOpen();
+
         return new Promise<CommitResult>((resolve, reject) => {
             this.#queue.push({ batches, receive, resolve, reject });
             this.#pump();
@@ -444,8 +496,12 @@ export class MdbxStorage implements Storage {
     }
 
     #pump(): void {
-        if (this.#inFlight !== undefined || this.#queue.length === 0) return;
+        if (this.#inFlight !== undefined || this.#queue.length === 0) {
+            return;
+        }
+
         const group = this.#queue;
+
         this.#queue = [];
         this.#inFlight = this.#flushGroup(group).finally(() => {
             this.#inFlight = undefined;
@@ -456,8 +512,10 @@ export class MdbxStorage implements Storage {
     async #flushGroup(group: QueuedCommit[]): Promise<void> {
         // Refresh meta from disk to stay consistent if another process wrote to this MDBX env.
         const metaBuf = this.#native.get(this.#handle, DBI_META, META_KEY);
+
         if (metaBuf !== undefined) {
             const m = parseJsonBuf<{ nextId: number; nextSeq: number }>(metaBuf);
+
             this.#nextId = Math.max(this.#nextId, m.nextId);
             this.#nextSeq = Math.max(this.#nextSeq, m.nextSeq);
         }
@@ -478,8 +536,10 @@ export class MdbxStorage implements Storage {
             const seqs: Seq[] = [];
             let refused: unknown;
             let hasRefused = false;
+
             for (const writes of item.batches) {
                 let actions: Map<number, DocAction>;
+
                 try {
                     actions = this.#prepareDocumentActions(writes);
                     this.#checkGlobalIds(overlay, writes);
@@ -490,20 +550,26 @@ export class MdbxStorage implements Storage {
                     hasRefused = true;
                     break;
                 }
+
                 const seq = seqFrom(nextSeq++);
+
                 this.#stageBatch(overlay, ops, writes, actions, seq);
                 seqs.push(seq);
+
                 for (const w of writes) {
                     const id = writeId(w);
+
                     if (id !== undefined && id + 1 > candidateNextId) {
                         candidateNextId = id + 1;
                     }
                 }
             }
+
             outcomes.push(hasRefused ? { item, seqs, refused } : { item, seqs });
         }
 
         const totalBatches = outcomes.reduce((sum, o) => sum + o.seqs.length, 0);
+
         if (totalBatches > 0) {
             ops.push({
                 dbi: DBI_META,
@@ -511,13 +577,18 @@ export class MdbxStorage implements Storage {
                 key: META_KEY,
                 value: encodeJsonBuf({ nextId: candidateNextId, nextSeq }),
             });
+
             try {
                 // Executes off the Node.js event loop on libuv worker thread with full MDBX_SYNC_DURABLE fsync!
                 await this.#native.commitOpsAsync(this.#handle, ops);
             } catch (error) {
-                for (const o of outcomes) o.item.reject(error);
+                for (const o of outcomes) {
+                    o.item.reject(error);
+                }
+
                 return;
             }
+
             this.#nextId = Math.max(this.#nextId, candidateNextId);
             this.#nextSeq = nextSeq;
             this.#syncCount++;
@@ -530,6 +601,7 @@ export class MdbxStorage implements Storage {
             for (let i = 0; i < o.seqs.length; i++) {
                 o.item.receive(i, o.seqs[i]!);
             }
+
             o.item.resolve(
                 o.refused !== undefined
                     ? { stored: o.seqs.length, refused: o.refused }
@@ -540,44 +612,63 @@ export class MdbxStorage implements Storage {
 
     #getRecordType(overlay: Overlay, id: number): string | undefined {
         const fromOverlay = overlay.recordIds.get(id);
-        if (fromOverlay !== undefined) return fromOverlay;
+
+        if (fromOverlay !== undefined) {
+            return fromOverlay;
+        }
+
         const b = this.#native.get(this.#handle, DBI_RECORD_IDS, u64be(id));
+
         return b === undefined ? undefined : b.toString("utf8");
     }
 
     #getDocumentRecord(overlay: Overlay, id: number): DocumentRecord | undefined {
         const fromOverlay = overlay.documents.get(id);
-        if (fromOverlay !== undefined) return fromOverlay;
+
+        if (fromOverlay !== undefined) {
+            return fromOverlay;
+        }
+
         const b = this.#native.get(this.#handle, DBI_DOCUMENTS, u64be(id));
+
         return b === undefined ? undefined : parseJsonBuf<DocumentRecord>(b);
     }
 
     #getCurrentDocumentId(overlay: Overlay, address: DocumentAddress): number | undefined {
         const key = addressKey(address);
+
         if (overlay.currentDocByAddr.has(key)) {
             const v = overlay.currentDocByAddr.get(key);
+
             return v === null ? undefined : v;
         }
+
         const { lo, hi } = docAddrBounds(key);
         const rows = this.#native.scan(this.#handle, DBI_DOC_BY_ADDR, lo, hi, true, 0);
+
         for (const row of rows) {
             const id = readU64be(row.value);
             const rec = this.#getDocumentRecord(overlay, id);
+
             if (rec !== undefined && rec.retiredAt === undefined) {
                 return id;
             }
         }
+
         return undefined;
     }
 
     #getLatestDocRevVersion(overlay: Overlay, id: number): number | undefined {
         const added = overlay.docRevsAdded.get(id);
+
         if (added !== undefined && added.length > 0) {
             return added[added.length - 1]!.rev.version;
         }
+
         if (overlay.docRevsCleared.has(id)) {
             return undefined;
         }
+
         const rows = this.#native.scan(
             this.#handle,
             DBI_DOC_REVS,
@@ -586,8 +677,13 @@ export class MdbxStorage implements Storage {
             true,
             1,
         );
-        if (rows.length === 0) return undefined;
+
+        if (rows.length === 0) {
+            return undefined;
+        }
+
         const rev = parseJsonBuf<StoredDocRev>(rows[0]!.value.subarray(1));
+
         return rev.version;
     }
 
@@ -597,16 +693,24 @@ export class MdbxStorage implements Storage {
         at: DocumentPoint,
     ): StoredDocument | undefined {
         const record = this.#getDocumentRecord(overlay, id);
-        if (record === undefined) return undefined;
+
+        if (record === undefined) {
+            return undefined;
+        }
+
         if (at !== "current" && isCurrentOnly(record)) {
             throw new StorageRequestError(`Document ${id} does not retain historical content`);
         }
-        if (!isAliveAt(record, at)) return undefined;
+
+        if (!isAliveAt(record, at)) {
+            return undefined;
+        }
 
         const upper = at === "current" ? Number.MAX_SAFE_INTEGER : at;
 
         // Gather revisions from disk (unless cleared in overlay) + overlay additions <= upper
         const revs: Array<{ seq: number; rev: StoredDocRev }> = [];
+
         if (!overlay.docRevsCleared.has(id)) {
             const diskRows = this.#native.scan(
                 this.#handle,
@@ -616,56 +720,76 @@ export class MdbxStorage implements Storage {
                 false,
                 0,
             );
+
             for (const row of diskRows) {
                 const seq = readU64be(row.key, 8);
+
                 revs.push({ seq, rev: parseJsonBuf<StoredDocRev>(row.value.subarray(1)) });
             }
         }
+
         const added = overlay.docRevsAdded.get(id);
+
         if (added !== undefined) {
             for (const entry of added) {
-                if (entry.seq <= upper) revs.push(entry);
+                if (entry.seq <= upper) {
+                    revs.push(entry);
+                }
             }
         }
+
         revs.sort((a, b) => a.seq - b.seq);
 
         let baseIdx = -1;
+
         for (let i = revs.length - 1; i >= 0; i--) {
             if (revs[i]!.rev.kind === "base") {
                 baseIdx = i;
                 break;
             }
         }
+
         if (baseIdx === -1) {
             throw new Error(`Document ${id} is missing a required base`);
         }
+
         const base = revs[baseIdx]!.rev;
         let value = structuredClone(base.content) as JsonObject;
         let deltasSinceBase = 0;
+
         for (let i = baseIdx + 1; i < revs.length; i++) {
             const r = revs[i]!.rev;
+
             if (r.kind !== "delta" || r.version !== base.version) {
                 throw new Error(`Document ${id} crosses a stored version boundary without a base`);
             }
+
             value = apply(value, r.content as never) as JsonObject;
             deltasSinceBase++;
         }
+
         return { record, version: base.version, value, deltasSinceBase };
     }
 
     #checkGlobalIds(overlay: Overlay, writes: readonly StorageWrite[]): void {
         const claimed = new Map<number, string>();
+
         for (const write of writes) {
-            if (write.type === "document.change" || write.type === "document.retire") continue;
+            if (write.type === "document.change" || write.type === "document.retire") {
+                continue;
+            }
+
             const isDoc = write.type === "document.create" || write.type === "document.copy";
             const table = isDoc ? "document" : write.type;
             const id = isDoc ? write.record.id : write.value.id;
             const existing = this.#getRecordType(overlay, id);
             const earlier = claimed.get(id);
+
             if (table === "conversation" || table === "entry" || table === "document") {
                 if (existing !== undefined) {
                     throw new Error(`ID ${id} already belongs to ${existing}`);
                 }
+
                 if (earlier !== undefined) {
                     throw new Error(`ID ${id} is written more than once`);
                 }
@@ -673,16 +797,19 @@ export class MdbxStorage implements Storage {
                 if (existing !== undefined && existing !== table) {
                     throw new Error(`ID ${id} already belongs to ${existing}`);
                 }
+
                 if (earlier !== undefined && earlier !== table) {
                     throw new Error(`ID ${id} is written as two record types`);
                 }
             }
+
             claimed.set(id, table);
         }
     }
 
     #prepareDocumentActions(writes: readonly StorageWrite[]): Map<number, DocAction> {
         const actions = new Map<number, DocAction>();
+
         for (const write of writes) {
             if (
                 write.type !== "document.create" &&
@@ -692,15 +819,18 @@ export class MdbxStorage implements Storage {
             ) {
                 continue;
             }
+
             const id =
                 write.type === "document.create" || write.type === "document.copy"
                     ? write.record.id
                     : write.id;
             let action = actions.get(id);
+
             if (action === undefined) {
                 action = { retire: false };
                 actions.set(id, action);
             }
+
             switch (write.type) {
                 case "document.create":
                     if (
@@ -710,6 +840,7 @@ export class MdbxStorage implements Storage {
                     ) {
                         throw new Error(`Document ${id} has more than one content command`);
                     }
+
                     action.create = write.record;
                     action.content = write.content;
                     break;
@@ -721,6 +852,7 @@ export class MdbxStorage implements Storage {
                     ) {
                         throw new Error(`Document ${id} has more than one content command`);
                     }
+
                     action.create = write.record;
                     action.copy = write.source;
                     break;
@@ -728,54 +860,75 @@ export class MdbxStorage implements Storage {
                     if (action.content !== undefined || action.copy !== undefined) {
                         throw new Error(`Document ${id} has more than one content command`);
                     }
+
                     action.content = write.content;
                     break;
                 case "document.retire":
                     if (action.retire) {
                         throw new Error(`Document ${id} is retired more than once`);
                     }
+
                     action.retire = true;
                     break;
             }
         }
+
         return actions;
     }
 
     #checkDocumentActions(overlay: Overlay, actions: Map<number, DocAction>): void {
         const liveCounts = new Map<string, number>();
+
         for (const [id, action] of actions) {
             if (action.copy !== undefined && actions.has(action.copy.id)) {
                 throw new Error(`Document copy ${id} source is changed in the copy batch`);
             }
+
             const existing = this.#getDocumentRecord(overlay, id);
+
             if (action.create === undefined && existing === undefined) {
                 throw new Error(`Unknown document: ${id}`);
             }
+
             if (action.create !== undefined && existing !== undefined) {
                 throw new Error(`Document ${id} already exists`);
             }
+
             if (existing?.retiredAt !== undefined) {
                 throw new Error(`Document ${id} is retired`);
             }
+
             if (action.content?.kind === "delta") {
                 const prevVersion = this.#getLatestDocRevVersion(overlay, id);
+
                 if (prevVersion === undefined) {
                     throw new Error(`Document ${id} delta has no base`);
                 }
+
                 if (prevVersion !== action.content.version) {
                     throw new Error(`Document ${id} version transition requires a base`);
                 }
             }
+
             const record = action.create ?? existing!;
             const key = addressKey(record);
             let live = liveCounts.get(key);
+
             if (live === undefined) {
                 live = this.#getCurrentDocumentId(overlay, record) === undefined ? 0 : 1;
             }
-            if (action.retire && existing !== undefined) live--;
-            if (action.create !== undefined && !action.retire) live++;
+
+            if (action.retire && existing !== undefined) {
+                live--;
+            }
+
+            if (action.create !== undefined && !action.retire) {
+                live++;
+            }
+
             liveCounts.set(key, live);
         }
+
         for (const live of liveCounts.values()) {
             if (live > 1) {
                 throw new Error("Document address already has a current incarnation");
@@ -785,17 +938,23 @@ export class MdbxStorage implements Storage {
 
     #resolveCopies(overlay: Overlay, actions: Map<number, DocAction>): void {
         for (const [id, action] of actions) {
-            if (action.copy === undefined) continue;
+            if (action.copy === undefined) {
+                continue;
+            }
+
             try {
                 const stored = this.#materializeWithOverlay(
                     overlay,
                     action.copy.id,
                     action.copy.at,
                 );
+
                 if (stored === undefined) {
                     throw new Error(`Fork source document ${action.copy.id} cannot be read`);
                 }
+
                 const create = action.create!;
+
                 if (
                     stored.record.scope.kind !== "conversation" ||
                     create.scope.kind !== "conversation" ||
@@ -808,6 +967,7 @@ export class MdbxStorage implements Storage {
                         `Fork source document ${action.copy.id} does not match the copied record`,
                     );
                 }
+
                 action.content = { kind: "base", version: stored.version, value: stored.value };
             } catch (error) {
                 throw new Error(`Document copy ${id} was rejected`, { cause: error });
@@ -846,9 +1006,11 @@ export class MdbxStorage implements Storage {
                     });
                     break;
                 }
+
                 case "entry": {
                     claim(write.value.id, "entry");
                     const recBuf = encodeJsonBuf(write.value);
+
                     ops.push({
                         dbi: DBI_ENTRIES,
                         op: OP_PUT,
@@ -861,6 +1023,7 @@ export class MdbxStorage implements Storage {
                         key: u64pair(write.value.conversationId, write.value.id),
                         value: recBuf,
                     });
+
                     if (write.value.head !== undefined) {
                         ops.push({
                             dbi: DBI_ENTRY_HEADS,
@@ -869,16 +1032,24 @@ export class MdbxStorage implements Storage {
                             value: recBuf,
                         });
                     }
+
                     break;
                 }
+
                 case "task": {
                     claim(write.value.id, "task");
                     const prev =
                         overlay.tasks.get(write.value.id) ??
                         (() => {
-                            const b = this.#native.get(this.#handle, DBI_TASKS, u64be(write.value.id));
+                            const b = this.#native.get(
+                                this.#handle,
+                                DBI_TASKS,
+                                u64be(write.value.id),
+                            );
+
                             return b === undefined ? undefined : parseJsonBuf<StoredTask>(b);
                         })();
+
                     if (prev !== undefined && prev.conversationId !== write.value.conversationId) {
                         ops.push({
                             dbi: DBI_TASKS_BY_CONV,
@@ -886,8 +1057,10 @@ export class MdbxStorage implements Storage {
                             key: u64pair(prev.conversationId, prev.id),
                         });
                     }
+
                     overlay.tasks.set(write.value.id, write.value);
                     const recBuf = encodeJsonBuf(write.value);
+
                     ops.push({
                         dbi: DBI_TASKS,
                         op: OP_PUT,
@@ -902,6 +1075,7 @@ export class MdbxStorage implements Storage {
                     });
                     break;
                 }
+
                 case "submission": {
                     claim(write.value.id, "submission");
                     const prev =
@@ -912,8 +1086,10 @@ export class MdbxStorage implements Storage {
                                 DBI_SUBMISSIONS,
                                 u64be(write.value.id),
                             );
+
                             return b === undefined ? undefined : parseJsonBuf<SubmissionRecord>(b);
                         })();
+
                     if (prev !== undefined) {
                         if (prev.conversationId !== write.value.conversationId) {
                             ops.push({
@@ -922,6 +1098,7 @@ export class MdbxStorage implements Storage {
                                 key: u64pair(prev.conversationId, prev.id),
                             });
                         }
+
                         if (
                             prev.requestId !== undefined &&
                             (prev.conversationId !== write.value.conversationId ||
@@ -934,8 +1111,10 @@ export class MdbxStorage implements Storage {
                             });
                         }
                     }
+
                     overlay.submissions.set(write.value.id, write.value);
                     const recBuf = encodeJsonBuf(write.value);
+
                     ops.push({
                         dbi: DBI_SUBMISSIONS,
                         op: OP_PUT,
@@ -948,6 +1127,7 @@ export class MdbxStorage implements Storage {
                         key: u64pair(write.value.conversationId, write.value.id),
                         value: recBuf,
                     });
+
                     if (write.value.requestId !== undefined) {
                         ops.push({
                             dbi: DBI_SUBS_BY_REQ,
@@ -956,8 +1136,10 @@ export class MdbxStorage implements Storage {
                             value: u64be(write.value.id),
                         });
                     }
+
                     break;
                 }
+
                 case "document.create":
                 case "document.copy":
                 case "document.change":
@@ -969,6 +1151,7 @@ export class MdbxStorage implements Storage {
         for (const [id, action] of actions) {
             const content = action.content;
             let record: DocumentRecord;
+
             if (action.create !== undefined) {
                 record = {
                     ...action.create,
@@ -978,10 +1161,13 @@ export class MdbxStorage implements Storage {
                 claim(id, "document");
                 overlay.documents.set(id, record);
                 const addrKey = addressKey(record);
+
                 if (!action.retire) {
                     overlay.currentDocByAddr.set(addrKey, id);
                 }
+
                 const recBuf = encodeJsonBuf(record);
+
                 ops.push({ dbi: DBI_DOCUMENTS, op: OP_PUT, key: u64be(id), value: recBuf });
                 ops.push({
                     dbi: DBI_DOC_BY_ADDR,
@@ -1005,15 +1191,18 @@ export class MdbxStorage implements Storage {
                     overlay.docRevsAdded.delete(id);
                     ops.push({ dbi: DBI_DOC_REVS, op: OP_DEL_PREFIX, key: u64be(id) });
                 }
+
                 const revObj: StoredDocRev =
                     content.kind === "base"
                         ? { kind: "base", version: content.version, content: content.value }
                         : { kind: "delta", version: content.version, content: content.ops };
                 let list = overlay.docRevsAdded.get(id);
+
                 if (list === undefined) {
                     list = [];
                     overlay.docRevsAdded.set(id, list);
                 }
+
                 list.push({ seq, rev: revObj });
                 ops.push({
                     dbi: DBI_DOC_REVS,
@@ -1028,10 +1217,16 @@ export class MdbxStorage implements Storage {
                     record = { ...record, retiredAt: seq };
                     overlay.documents.set(id, record);
                     const addrKey = addressKey(record);
-                    if (overlay.currentDocByAddr.get(addrKey) === id || !overlay.currentDocByAddr.has(addrKey)) {
+
+                    if (
+                        overlay.currentDocByAddr.get(addrKey) === id ||
+                        !overlay.currentDocByAddr.has(addrKey)
+                    ) {
                         overlay.currentDocByAddr.set(addrKey, null);
                     }
+
                     const recBuf = encodeJsonBuf(record);
+
                     ops.push({ dbi: DBI_DOCUMENTS, op: OP_PUT, key: u64be(id), value: recBuf });
                     ops.push({
                         dbi: DBI_DOC_BY_SCOPE,
@@ -1040,6 +1235,7 @@ export class MdbxStorage implements Storage {
                         value: recBuf,
                     });
                 }
+
                 if (isCurrentOnly(record)) {
                     overlay.docRevsCleared.add(id);
                     overlay.docRevsAdded.delete(id);
@@ -1051,19 +1247,26 @@ export class MdbxStorage implements Storage {
 
     async mintId<I extends Id<string>>(): Promise<I> {
         this.#assertOpen();
+
         if (!Number.isSafeInteger(this.#nextId)) {
             throw new Error("ID space is exhausted");
         }
+
         return idFrom<I>(this.#nextId++);
     }
 
     #readConversationSync(id: number): ConversationRecord | undefined {
         const b = this.#native.get(this.#handle, DBI_CONVERSATIONS, u64be(id));
+
         return b === undefined ? undefined : parseJsonBuf<ConversationRecord>(b);
     }
 
-    async conversation(id: ConversationId, _context: Context): Promise<ConversationRecord | undefined> {
+    async conversation(
+        id: ConversationId,
+        _context: Context,
+    ): Promise<ConversationRecord | undefined> {
         this.#assertOpen();
+
         return this.#readConversationSync(id);
     }
 
@@ -1083,9 +1286,11 @@ export class MdbxStorage implements Storage {
                     ? null
                     : u64be(start.after - 1)
                 : null;
+
         if (reverse && start.after !== undefined && start.after <= 0) {
             return { items: [] };
         }
+
         const hasFilter =
             query.ownerConversationId !== undefined || query.ownerTaskId !== undefined;
         const rows = this.#native.scan(
@@ -1097,25 +1302,37 @@ export class MdbxStorage implements Storage {
             hasFilter ? 0 : limit + 1,
         );
         const out: ConversationRecord[] = [];
+
         for (const row of rows) {
             const rec = parseJsonBuf<ConversationRecord>(row.value);
+
             if (
                 query.ownerConversationId !== undefined &&
                 rec.owner?.conversationId !== query.ownerConversationId
             ) {
                 continue;
             }
+
             if (query.ownerTaskId !== undefined && rec.owner?.taskId !== query.ownerTaskId) {
                 continue;
             }
+
             out.push(rec);
-            if (out.length > limit) break;
+
+            if (out.length > limit) {
+                break;
+            }
         }
+
         return makePage(out, limit, start.order);
     }
 
     entry(id: EntryId, context: Context): Promise<StoredEntry | undefined>;
-    entry(conversationId: ConversationId, id: EntryId, context: Context): Promise<StoredEntry | undefined>;
+    entry(
+        conversationId: ConversationId,
+        id: EntryId,
+        context: Context,
+    ): Promise<StoredEntry | undefined>;
     async entry(
         idOrConversationId: EntryId | ConversationId,
         idOrContext: EntryId | Context,
@@ -1128,30 +1345,52 @@ export class MdbxStorage implements Storage {
                 : typeof idOrContext === "number"
                   ? idOrContext
                   : undefined;
+
         if (id === undefined) {
             throw new StorageRequestError("Storage.entry() requires an entry ID");
         }
+
         let conversation: ConversationRecord | undefined;
+
         if (context !== undefined) {
             const convId = idOrConversationId as number;
+
             conversation = this.#readConversationSync(convId);
+
             if (conversation === undefined) {
                 throw new StorageRequestError(`Unknown conversation: ${convId}`);
             }
         }
+
         const b = this.#native.get(this.#handle, DBI_ENTRIES, u64be(id));
-        if (b === undefined) return undefined;
+
+        if (b === undefined) {
+            return undefined;
+        }
+
         const stored = parseJsonBuf<{ commitSeq: number; record: EntryRecord }>(b);
+
         if (conversation !== undefined) {
             let upperEntryId = Number.POSITIVE_INFINITY;
+
             while (conversation.id !== stored.record.conversationId) {
-                if (conversation.parent === undefined) return undefined;
+                if (conversation.parent === undefined) {
+                    return undefined;
+                }
+
                 upperEntryId = Math.min(upperEntryId, conversation.parent.at);
                 conversation = this.#readConversationSync(conversation.parent.conversationId);
-                if (conversation === undefined) return undefined;
+
+                if (conversation === undefined) {
+                    return undefined;
+                }
             }
-            if (stored.record.id > upperEntryId) return undefined;
+
+            if (stored.record.id > upperEntryId) {
+                return undefined;
+            }
         }
+
         return { entry: stored.record, commitSeq: seqFrom(stored.commitSeq) };
     }
 
@@ -1162,26 +1401,37 @@ export class MdbxStorage implements Storage {
     ): Promise<(EntryRecord & { readonly head: EntryId }) | undefined> {
         this.#assertOpen();
         let conversation = this.#readConversationSync(conversationId);
+
         if (conversation === undefined) {
             throw new StorageRequestError(`Unknown conversation: ${conversationId}`);
         }
+
         let upper: number | undefined = atOrBeforeEntryId;
+
         while (true) {
             if (upper === undefined || upper >= 0) {
                 const lo = u64pair(conversation.id, 0);
                 const hi = u64pair(conversation.id, upper ?? Number.MAX_SAFE_INTEGER);
                 const rows = this.#native.scan(this.#handle, DBI_ENTRY_HEADS, lo, hi, true, 1);
+
                 if (rows.length > 0) {
                     return parseJsonBuf<EntryRecord & { readonly head: EntryId }>(rows[0]!.value);
                 }
             }
-            if (conversation.parent === undefined) return undefined;
+
+            if (conversation.parent === undefined) {
+                return undefined;
+            }
+
             upper =
                 upper === undefined
                     ? conversation.parent.at
                     : Math.min(upper, conversation.parent.at);
             conversation = this.#readConversationSync(conversation.parent.conversationId);
-            if (conversation === undefined) return undefined;
+
+            if (conversation === undefined) {
+                return undefined;
+            }
         }
     }
 
@@ -1194,6 +1444,7 @@ export class MdbxStorage implements Storage {
         this.#assertOpen();
         const { order, after } = scanStart(query.order, cursor, "descending");
         let conversation = this.#readConversationSync(query.conversationId);
+
         if (conversation === undefined) {
             throw new StorageRequestError(`Unknown conversation: ${query.conversationId}`);
         }
@@ -1201,25 +1452,42 @@ export class MdbxStorage implements Storage {
         if (order === "ascending") {
             const segments: Array<{ conversationId: number; upper: number | undefined }> = [];
             let upper: number | undefined = query.maxEntryId;
+
             while (true) {
                 segments.push({ conversationId: conversation.id, upper });
-                if (conversation.parent === undefined) break;
+
+                if (conversation.parent === undefined) {
+                    break;
+                }
+
                 upper =
                     upper === undefined
                         ? conversation.parent.at
                         : Math.min(upper, conversation.parent.at);
-                if (query.minEntryId !== undefined && upper < query.minEntryId) break;
+
+                if (query.minEntryId !== undefined && upper < query.minEntryId) {
+                    break;
+                }
+
                 conversation = this.#readConversationSync(conversation.parent.conversationId)!;
             }
+
             let lower: number | undefined = query.minEntryId;
+
             if (after !== undefined) {
                 lower = Math.max(lower ?? after + 1, after + 1);
             }
+
             const values: EntryRecord[] = [];
+
             for (const seg of segments.reverse()) {
                 const segLo = Math.max(0, lower ?? 0);
                 const segHi = seg.upper ?? Number.MAX_SAFE_INTEGER;
-                if (segLo > segHi) continue;
+
+                if (segLo > segHi) {
+                    continue;
+                }
+
                 const rows = this.#native.scan(
                     this.#handle,
                     DBI_ENTRIES_BY_CONV,
@@ -1228,21 +1496,32 @@ export class MdbxStorage implements Storage {
                     false,
                     limit + 1 - values.length,
                 );
-                for (const r of rows) values.push(parseJsonBuf<EntryRecord>(r.value));
-                if (values.length > limit) break;
+
+                for (const r of rows) {
+                    values.push(parseJsonBuf<EntryRecord>(r.value));
+                }
+
+                if (values.length > limit) {
+                    break;
+                }
             }
+
             return makePage(values, limit, "ascending");
         }
 
         // Descending
         let upper: number | undefined = query.maxEntryId;
+
         if (after !== undefined) {
             upper = Math.min(upper ?? Number.MAX_SAFE_INTEGER, after - 1);
         }
+
         const values: EntryRecord[] = [];
+
         while (true) {
             const segLo = Math.max(0, query.minEntryId ?? 0);
             const segHi = upper ?? Number.MAX_SAFE_INTEGER;
+
             if (segLo <= segHi && segHi >= 0) {
                 const rows = this.#native.scan(
                     this.#handle,
@@ -1252,22 +1531,35 @@ export class MdbxStorage implements Storage {
                     true,
                     limit + 1 - values.length,
                 );
-                for (const r of rows) values.push(parseJsonBuf<EntryRecord>(r.value));
+
+                for (const r of rows) {
+                    values.push(parseJsonBuf<EntryRecord>(r.value));
+                }
             }
-            if (values.length > limit || conversation.parent === undefined) break;
+
+            if (values.length > limit || conversation.parent === undefined) {
+                break;
+            }
+
             upper =
                 upper === undefined
                     ? conversation.parent.at
                     : Math.min(upper, conversation.parent.at);
-            if (query.minEntryId !== undefined && upper < query.minEntryId) break;
+
+            if (query.minEntryId !== undefined && upper < query.minEntryId) {
+                break;
+            }
+
             conversation = this.#readConversationSync(conversation.parent.conversationId)!;
         }
+
         return makePage(values, limit, "descending");
     }
 
     async task(id: TaskId, _context: Context): Promise<StoredTask | undefined> {
         this.#assertOpen();
         const b = this.#native.get(this.#handle, DBI_TASKS, u64be(id));
+
         return b === undefined ? undefined : parseJsonBuf<StoredTask>(b);
     }
 
@@ -1280,9 +1572,11 @@ export class MdbxStorage implements Storage {
         this.#assertOpen();
         const start = scanStart(query.order, cursor, "ascending");
         const reverse = start.order === "descending";
+
         if (reverse && start.after !== undefined && start.after <= 0) {
             return { items: [] };
         }
+
         const hasSecondaryFilter =
             query.kind !== undefined ||
             query.status !== undefined ||
@@ -1290,12 +1584,12 @@ export class MdbxStorage implements Storage {
             query.background !== undefined;
 
         let rows: Array<{ key: Buffer; value: Buffer }>;
+
         if (query.conversationId !== undefined) {
             const segLo = !reverse && start.after !== undefined ? Math.max(0, start.after + 1) : 0;
             const segHi =
-                reverse && start.after !== undefined
-                    ? start.after - 1
-                    : Number.MAX_SAFE_INTEGER;
+                reverse && start.after !== undefined ? start.after - 1 : Number.MAX_SAFE_INTEGER;
+
             rows =
                 segLo <= segHi
                     ? this.#native.scan(
@@ -1308,8 +1602,10 @@ export class MdbxStorage implements Storage {
                       )
                     : [];
         } else {
-            const lo = !reverse && start.after !== undefined ? u64be(Math.max(0, start.after + 1)) : null;
+            const lo =
+                !reverse && start.after !== undefined ? u64be(Math.max(0, start.after + 1)) : null;
             const hi = reverse && start.after !== undefined ? u64be(start.after - 1) : null;
+
             rows = this.#native.scan(
                 this.#handle,
                 DBI_TASKS,
@@ -1321,25 +1617,40 @@ export class MdbxStorage implements Storage {
         }
 
         const out: StoredTask[] = [];
+
         for (const r of rows) {
             const t = parseJsonBuf<StoredTask>(r.value);
-            if (query.kind !== undefined && t.kind !== query.kind) continue;
-            if (query.status !== undefined && t.state.status !== query.status) continue;
+
+            if (query.kind !== undefined && t.kind !== query.kind) {
+                continue;
+            }
+
+            if (query.status !== undefined && t.state.status !== query.status) {
+                continue;
+            }
+
             if (query.abortRequested !== undefined && t.abortRequested !== query.abortRequested) {
                 continue;
             }
+
             if (query.background !== undefined && Boolean(t.background) !== query.background) {
                 continue;
             }
+
             out.push(t);
-            if (out.length > limit) break;
+
+            if (out.length > limit) {
+                break;
+            }
         }
+
         return makePage(out, limit, start.order);
     }
 
     async submission(id: SubmissionId, _context: Context): Promise<SubmissionRecord | undefined> {
         this.#assertOpen();
         const b = this.#native.get(this.#handle, DBI_SUBMISSIONS, u64be(id));
+
         return b === undefined ? undefined : parseJsonBuf<SubmissionRecord>(b);
     }
 
@@ -1352,18 +1663,20 @@ export class MdbxStorage implements Storage {
         this.#assertOpen();
         const start = scanStart(query.order, cursor, "ascending");
         const reverse = start.order === "descending";
+
         if (reverse && start.after !== undefined && start.after <= 0) {
             return { items: [] };
         }
+
         const hasStatus = query.status !== undefined;
 
         let rows: Array<{ key: Buffer; value: Buffer }>;
+
         if (query.conversationId !== undefined) {
             const segLo = !reverse && start.after !== undefined ? Math.max(0, start.after + 1) : 0;
             const segHi =
-                reverse && start.after !== undefined
-                    ? start.after - 1
-                    : Number.MAX_SAFE_INTEGER;
+                reverse && start.after !== undefined ? start.after - 1 : Number.MAX_SAFE_INTEGER;
+
             rows =
                 segLo <= segHi
                     ? this.#native.scan(
@@ -1376,8 +1689,10 @@ export class MdbxStorage implements Storage {
                       )
                     : [];
         } else {
-            const lo = !reverse && start.after !== undefined ? u64be(Math.max(0, start.after + 1)) : null;
+            const lo =
+                !reverse && start.after !== undefined ? u64be(Math.max(0, start.after + 1)) : null;
             const hi = reverse && start.after !== undefined ? u64be(start.after - 1) : null;
+
             rows = this.#native.scan(
                 this.#handle,
                 DBI_SUBMISSIONS,
@@ -1389,12 +1704,21 @@ export class MdbxStorage implements Storage {
         }
 
         const out: SubmissionRecord[] = [];
+
         for (const r of rows) {
             const sub = parseJsonBuf<SubmissionRecord>(r.value);
-            if (query.status !== undefined && sub.status !== query.status) continue;
+
+            if (query.status !== undefined && sub.status !== query.status) {
+                continue;
+            }
+
             out.push(sub);
-            if (out.length > limit) break;
+
+            if (out.length > limit) {
+                break;
+            }
         }
+
         return makePage(out, limit, start.order);
     }
 
@@ -1409,8 +1733,13 @@ export class MdbxStorage implements Storage {
             DBI_SUBS_BY_REQ,
             subReqKeyBuf(conversationId, requestId),
         );
-        if (idBuf === undefined) return undefined;
+
+        if (idBuf === undefined) {
+            return undefined;
+        }
+
         const b = this.#native.get(this.#handle, DBI_SUBMISSIONS, idBuf);
+
         return b === undefined ? undefined : parseJsonBuf<SubmissionRecord>(b);
     }
 
@@ -1422,12 +1751,21 @@ export class MdbxStorage implements Storage {
         this.#assertOpen();
         const { lo, hi } = docAddrBounds(addressKey(address));
         const rows = this.#native.scan(this.#handle, DBI_DOC_BY_ADDR, lo, hi, true, 0);
+
         for (const row of rows) {
             const docBuf = this.#native.get(this.#handle, DBI_DOCUMENTS, row.value);
-            if (docBuf === undefined) continue;
+
+            if (docBuf === undefined) {
+                continue;
+            }
+
             const rec = parseJsonBuf<DocumentRecord>(docBuf);
-            if (isAliveAt(rec, at)) return rec;
+
+            if (isAliveAt(rec, at)) {
+                return rec;
+            }
         }
+
         return undefined;
     }
 
@@ -1440,24 +1778,38 @@ export class MdbxStorage implements Storage {
         const upper = at === "current" ? Number.MAX_SAFE_INTEGER : at;
         // Single atomic MDBX_TXN_RDONLY snapshot across documents + doc_revs!
         const res = this.#native.readDocument(this.#handle, u64be(id), u64be(upper));
-        if (res === undefined) return undefined;
+
+        if (res === undefined) {
+            return undefined;
+        }
+
         const record = parseJsonBuf<DocumentRecord>(res.record);
+
         if (at !== "current" && isCurrentOnly(record)) {
             throw new StorageRequestError(`Document ${id} does not retain historical content`);
         }
-        if (!isAliveAt(record, at)) return undefined;
+
+        if (!isAliveAt(record, at)) {
+            return undefined;
+        }
+
         if (res.base === null) {
             throw new Error(`Document ${id} is missing a required base`);
         }
+
         const base = parseJsonBuf<StoredDocRev>(res.base);
         let value = base.content as JsonObject;
+
         for (const dbuf of res.deltas) {
             const d = parseJsonBuf<StoredDocRev>(dbuf);
+
             if (d.kind !== "delta" || d.version !== base.version) {
                 throw new Error(`Document ${id} crosses a stored version boundary without a base`);
             }
+
             value = apply(value, d.content as never) as JsonObject;
         }
+
         return { record, version: base.version, value, deltasSinceBase: res.deltas.length };
     }
 
@@ -1474,13 +1826,25 @@ export class MdbxStorage implements Storage {
         const hi = docScopeKeyBuf(query.scope, Number.MAX_SAFE_INTEGER);
         const rows = this.#native.scan(this.#handle, DBI_DOC_BY_SCOPE, lo, hi, false, 0);
         const out: DocumentRecord[] = [];
+
         for (const r of rows) {
             const rec = parseJsonBuf<DocumentRecord>(r.value);
-            if (query.kind !== undefined && rec.kind !== query.kind) continue;
-            if (!isAliveAt(rec, query.at)) continue;
+
+            if (query.kind !== undefined && rec.kind !== query.kind) {
+                continue;
+            }
+
+            if (!isAliveAt(rec, query.at)) {
+                continue;
+            }
+
             out.push(rec);
-            if (out.length > limit) break;
+
+            if (out.length > limit) {
+                break;
+            }
         }
+
         return makePage(out, limit, "ascending");
     }
 
@@ -1489,6 +1853,7 @@ export class MdbxStorage implements Storage {
             this.#closed = true;
             this.#closing = this.#closeInternal();
         }
+
         return this.#closing;
     }
 
@@ -1500,6 +1865,7 @@ export class MdbxStorage implements Storage {
                 this.#pump();
             }
         }
+
         this.#native.close(this.#handle);
     }
 
@@ -1515,6 +1881,7 @@ export class MdbxStorage implements Storage {
                 value: encodeJsonBuf({ nextId, nextSeq }),
             },
         ];
+
         this.#native.commitOpsSync(this.#handle, allOps);
         this.#nextId = nextId;
         this.#nextSeq = nextSeq;

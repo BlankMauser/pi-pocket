@@ -33,14 +33,20 @@ class WorkerSqliteDb implements SqliteDatabase {
 
     #stmt(sql: string) {
         let s = this.#stmts.get(sql);
+
         if (s === undefined) {
             s = this.db.prepare(sql);
             this.#stmts.set(sql, s);
+
             if (this.#stmts.size > 256) {
                 const first = this.#stmts.keys().next().value;
-                if (first !== undefined) this.#stmts.delete(first);
+
+                if (first !== undefined) {
+                    this.#stmts.delete(first);
+                }
             }
         }
+
         return s;
     }
 
@@ -69,10 +75,14 @@ class WorkerSqliteDb implements SqliteDatabase {
             // Already inside the group-commit BEGIN IMMEDIATE transaction!
             return callback(this);
         }
+
         this.db.exec("BEGIN IMMEDIATE");
+
         try {
             const res = await callback(this);
+
             this.db.exec("COMMIT");
+
             return res;
         } catch (error) {
             try {
@@ -80,6 +90,7 @@ class WorkerSqliteDb implements SqliteDatabase {
             } catch {
                 // ignore rollback failure
             }
+
             throw error;
         }
     }
@@ -87,26 +98,35 @@ class WorkerSqliteDb implements SqliteDatabase {
     async runGroup<T>(callback: () => Promise<T>): Promise<T> {
         this.db.exec("BEGIN IMMEDIATE");
         this.#inOuterTx = true;
+
         try {
             const res = await callback();
+
             this.#inOuterTx = false;
             this.db.exec("COMMIT");
+
             return res;
         } catch (error) {
             this.#inOuterTx = false;
+
             try {
                 this.db.exec("ROLLBACK");
             } catch {
                 // ignore rollback failure
             }
+
             throw error;
         }
     }
 
     async close(): Promise<void> {
-        if (this.#closed) return;
+        if (this.#closed) {
+            return;
+        }
+
         this.#closed = true;
         this.#stmts.clear();
+
         try {
             this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
         } finally {
@@ -119,10 +139,15 @@ interface CommitCallMsg {
     batches: readonly (readonly StorageWrite[])[];
 }
 
+type SqlOp = "exec" | "run" | "runCounted" | "get" | "all";
+
 interface WorkerRequest {
     id: number;
-    type: "commitGroup" | "close";
+    type: "commitGroup" | "sql" | "txBegin" | "txCommit" | "txRollback" | "close";
     calls?: CommitCallMsg[];
+    op?: SqlOp;
+    sql?: string;
+    params?: SqliteValue[];
 }
 
 interface CallReply {
@@ -132,13 +157,19 @@ interface CallReply {
 
 async function main() {
     const port = parentPort;
-    if (!port) throw new Error("sqlite-worker must run as a worker_thread");
+
+    if (!port) {
+        throw new Error("sqlite-worker must run as a worker_thread");
+    }
+
     const init = workerData as WorkerInit;
 
     if (init.path !== ":memory:") {
         mkdirSync(dirname(init.path), { recursive: true });
     }
+
     const rawDb = new DatabaseSync(init.path, { timeout: init.busyTimeoutMs });
+
     rawDb.exec("PRAGMA journal_mode = WAL");
     rawDb.exec(`PRAGMA synchronous = ${init.syncMode}`);
     rawDb.exec(`PRAGMA wal_autocheckpoint = ${init.walAutoCheckpointPages}`);
@@ -158,10 +189,35 @@ async function main() {
     const ctx = BACKGROUND_CONTEXT;
     let serial = Promise.resolve();
 
+    const runSqlOp = async (op: SqlOp, sql: string, params: SqliteValue[]): Promise<unknown> => {
+        switch (op) {
+            case "exec":
+                await adapter.exec(sql);
+
+                return undefined;
+            case "run":
+                await adapter.run(sql, ...params);
+
+                return undefined;
+            case "runCounted":
+                return await adapter.runCounted(sql, ...params);
+            case "get":
+                return await adapter.get(sql, ...params);
+            case "all":
+                return await adapter.all(sql, ...params);
+        }
+    };
+
     port.on("message", (msg: WorkerRequest) => {
         serial = serial.then(async () => {
             if (msg.type === "close") {
                 try {
+                    try {
+                        rawDb.exec("ROLLBACK");
+                    } catch {
+                        // no active transaction
+                    }
+
                     await storage.close(ctx);
                     port.postMessage({ id: msg.id, ok: true });
                 } catch (error) {
@@ -171,13 +227,82 @@ async function main() {
                         error: error instanceof Error ? error.message : String(error),
                     });
                 }
+
+                return;
+            }
+
+            if (msg.type === "sql") {
+                try {
+                    const result = await runSqlOp(msg.op!, msg.sql!, msg.params ?? []);
+
+                    port.postMessage({ id: msg.id, ok: true, result });
+                } catch (error) {
+                    port.postMessage({
+                        id: msg.id,
+                        ok: false,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+
+                return;
+            }
+
+            if (msg.type === "txBegin") {
+                try {
+                    rawDb.exec("BEGIN IMMEDIATE");
+                    port.postMessage({ id: msg.id, ok: true });
+                } catch (error) {
+                    port.postMessage({
+                        id: msg.id,
+                        ok: false,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+
+                return;
+            }
+
+            if (msg.type === "txCommit") {
+                try {
+                    rawDb.exec("COMMIT");
+                    port.postMessage({ id: msg.id, ok: true });
+                } catch (error) {
+                    port.postMessage({
+                        id: msg.id,
+                        ok: false,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+
+                return;
+            }
+
+            if (msg.type === "txRollback") {
+                try {
+                    try {
+                        rawDb.exec("ROLLBACK");
+                    } catch {
+                        // SQLite may have already rolled back on statement error
+                    }
+
+                    port.postMessage({ id: msg.id, ok: true });
+                } catch (error) {
+                    port.postMessage({
+                        id: msg.id,
+                        ok: false,
+                        error: error instanceof Error ? error.message : String(error),
+                    });
+                }
+
                 return;
             }
 
             if (msg.type === "commitGroup") {
                 const calls = msg.calls ?? [];
+
                 try {
                     const replies: CallReply[] = [];
+
                     await adapter.runGroup(async () => {
                         for (const call of calls) {
                             const seqs: number[] = [];
@@ -188,8 +313,10 @@ async function main() {
                                 },
                                 ctx,
                             );
+
                             if (res.refused !== undefined) {
                                 const err = res.refused;
+
                                 replies.push({
                                     seqs,
                                     refused: {

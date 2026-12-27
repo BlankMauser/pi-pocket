@@ -544,8 +544,7 @@ export class PocketApp {
     readonly #home: string;
     readonly #storageBackend: StorageBackend;
     #storageStats:
-        | (() => { syncs: number; groupCommits: number; batchesCommitted: number })
-        | undefined;
+        (() => { syncs: number; groupCommits: number; batchesCommitted: number }) | undefined;
     /** The clock durable work runs by. */
     readonly now: () => number;
 
@@ -1090,10 +1089,12 @@ export class PocketApp {
 
         let storage: Storage;
         let watched: Storage;
+
         if (this.#storageBackend === "mdbx" || this.#storageBackend === "mdbx-nometasync") {
             const syncMode = this.#storageBackend === "mdbx-nometasync" ? "nometasync" : "durable";
             const mdbxDir = join(this.dataDir, "pocket.mdbx");
             const mdbx = await MdbxStorage.open(mdbxDir, { syncMode });
+
             storage = mdbx;
             this.#storageStats = () => mdbx.stats();
             watched = storage;
@@ -1101,6 +1102,7 @@ export class PocketApp {
             this.#log(
                 `Storage: ${this.#storageBackend} (libmdbx ${mdbxVersion()}, ${syncMode}, off-thread group commit) at ${mdbxDir}`,
             );
+
             if (this.#coldOptions !== undefined) {
                 this.#log(
                     "Cold store is disabled with --storage mdbx (cold store currently reads SQLite directly).",
@@ -1109,25 +1111,22 @@ export class PocketApp {
         } else if (this.#storageBackend === "sqlite-group") {
             const path = join(this.dataDir, "pocket.sqlite");
             const sqg = await GroupCommitSqliteStorage.open(path, { syncMode: "FULL" });
+
             storage = sqg;
             this.#storageStats = () => sqg.stats();
-            watched = storage;
+            // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
+            watched = this.cold.guard(storage);
             this.#openingStorage = watched;
-            this.#log(
-                `Storage: sqlite-group (WAL, synchronous=FULL, off-thread group commit + unblocked reader) at ${path}`,
-            );
-            if (this.#coldOptions !== undefined) {
-                this.#log(
-                    "Cold store is disabled with --storage sqlite-group (cold store shares the main-thread SQLite handle).",
-                );
-            }
+            await this.cold.open(sqg.database, path, this.#coldOptions);
         } else {
             const path = join(this.dataDir, "pocket.sqlite");
             // As `openNodeSqliteStorage` opens it, keeping the database: the cold store writes on the same connection.
             const database = await openNodeSqliteDatabase(path);
+
             if (this.#storageBackend === "sqlite-full") {
                 await database.exec("PRAGMA synchronous = FULL");
             }
+
             storage = await SqliteStorage.open(database);
             // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
             watched = this.cold.guard(storage);
@@ -1135,6 +1134,7 @@ export class PocketApp {
             this.#openingStorage = watched;
             await this.cold.open(database, path, this.#coldOptions);
         }
+
         this.harness = await Harness.open(
             watched,
             {

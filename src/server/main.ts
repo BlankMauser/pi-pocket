@@ -71,7 +71,7 @@ function parseArgs(argv: string[]) {
             options.rotateToken = true;
         } else if (arg === "--help" || arg === "-h") {
             console.log(
-                "pi-pocket [--host 127.0.0.1] [--port 8787] [--cwd DIR] [--data DIR] [--storage sqlite|sqlite-full|sqlite-group|mdbx|mdbx-nometasync] [--migrate-to-mdbx] [--rotate-token]",
+                "pi-pocket [--host 127.0.0.1] [--port 8787] [--cwd DIR] [--data DIR] [--storage sqlite-group|sqlite|sqlite-full|mdbx|mdbx-nometasync] [--migrate-to-mdbx] [--rotate-token]",
             );
             process.exit(0);
         } else {
@@ -109,10 +109,8 @@ if (options.migrateToMdbx) {
     const sqlitePath = join(options.data, "pocket.sqlite");
     const mdbxDir = join(options.data, "pocket.mdbx");
     const summary = await migrateSqliteToMdbx(sqlitePath, mdbxDir);
-    console.log(
-        `Migrated ${sqlitePath} -> ${mdbxDir}:`,
-        JSON.stringify(summary),
-    );
+
+    console.log(`Migrated ${sqlitePath} -> ${mdbxDir}:`, JSON.stringify(summary));
     process.exit(0);
 }
 

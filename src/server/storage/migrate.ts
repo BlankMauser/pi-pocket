@@ -35,24 +35,30 @@ export async function migrateSqliteToMdbx(
     if (!existsSync(sqlitePath)) {
         throw new Error(`SQLite database not found: ${sqlitePath}`);
     }
+
     const db = new DatabaseSync(sqlitePath, { readOnly: true, timeout: 10_000 });
     const mdbx = await MdbxStorage.open(mdbxDir, { syncMode: "durable" });
     const ctx = BACKGROUND_CONTEXT;
+
     try {
         const meta = db
             .prepare("SELECT next_id, next_seq FROM durable_metadata WHERE singleton = 1")
             .get() as { next_id: string | number; next_seq: number } | undefined;
+
         if (meta === undefined) {
             throw new Error("SQLite database is missing durable_metadata");
         }
+
         const nextId = Number(meta.next_id);
         const nextSeq = Number(meta.next_seq);
 
         const ops: Array<{ dbi: number; op: 0; key: Buffer; value: Buffer }> = [];
 
-        const recordIds = db
-            .prepare("SELECT id, record_type FROM record_ids")
-            .all() as Array<{ id: number; record_type: string }>;
+        const recordIds = db.prepare("SELECT id, record_type FROM record_ids").all() as Array<{
+            id: number;
+            record_type: string;
+        }>;
+
         for (const r of recordIds) {
             ops.push({
                 dbi: MDBX_DBIS.RECORD_IDS,
@@ -62,11 +68,14 @@ export async function migrateSqliteToMdbx(
             });
         }
 
-        const conversations = db
-            .prepare("SELECT id, record FROM conversations")
-            .all() as Array<{ id: number; record: string }>;
+        const conversations = db.prepare("SELECT id, record FROM conversations").all() as Array<{
+            id: number;
+            record: string;
+        }>;
+
         for (const c of conversations) {
             const rec = JSON.parse(c.record) as ConversationRecord;
+
             ops.push({
                 dbi: MDBX_DBIS.CONVERSATIONS,
                 op: MDBX_HELPERS.OP_PUT,
@@ -84,9 +93,11 @@ export async function migrateSqliteToMdbx(
             commit_seq: number;
             record: string;
         }>;
+
         for (const e of entries) {
             const rec = JSON.parse(e.record) as EntryRecord;
             const recBuf = MDBX_HELPERS.encodeJsonBuf(rec);
+
             ops.push({
                 dbi: MDBX_DBIS.ENTRIES,
                 op: MDBX_HELPERS.OP_PUT,
@@ -99,6 +110,7 @@ export async function migrateSqliteToMdbx(
                 key: MDBX_HELPERS.u64pair(rec.conversationId, rec.id),
                 value: recBuf,
             });
+
             if (rec.head !== undefined) {
                 ops.push({
                     dbi: MDBX_DBIS.ENTRY_HEADS,
@@ -109,12 +121,15 @@ export async function migrateSqliteToMdbx(
             }
         }
 
-        const tasks = db
-            .prepare("SELECT id, record FROM tasks")
-            .all() as Array<{ id: number; record: string }>;
+        const tasks = db.prepare("SELECT id, record FROM tasks").all() as Array<{
+            id: number;
+            record: string;
+        }>;
+
         for (const t of tasks) {
             const rec = JSON.parse(t.record) as TaskRecord<JsonValue, JsonValue, JsonValue>;
             const recBuf = MDBX_HELPERS.encodeJsonBuf(rec);
+
             ops.push({
                 dbi: MDBX_DBIS.TASKS,
                 op: MDBX_HELPERS.OP_PUT,
@@ -129,12 +144,15 @@ export async function migrateSqliteToMdbx(
             });
         }
 
-        const submissions = db
-            .prepare("SELECT id, record FROM submissions")
-            .all() as Array<{ id: number; record: string }>;
+        const submissions = db.prepare("SELECT id, record FROM submissions").all() as Array<{
+            id: number;
+            record: string;
+        }>;
+
         for (const s of submissions) {
             const rec = JSON.parse(s.record) as SubmissionRecord;
             const recBuf = MDBX_HELPERS.encodeJsonBuf(rec);
+
             ops.push({
                 dbi: MDBX_DBIS.SUBMISSIONS,
                 op: MDBX_HELPERS.OP_PUT,
@@ -147,6 +165,7 @@ export async function migrateSqliteToMdbx(
                 key: MDBX_HELPERS.u64pair(rec.conversationId, rec.id),
                 value: recBuf,
             });
+
             if (rec.requestId !== undefined) {
                 ops.push({
                     dbi: MDBX_DBIS.SUBS_BY_REQ,
@@ -157,12 +176,15 @@ export async function migrateSqliteToMdbx(
             }
         }
 
-        const documents = db
-            .prepare("SELECT id, record FROM documents")
-            .all() as Array<{ id: number; record: string }>;
+        const documents = db.prepare("SELECT id, record FROM documents").all() as Array<{
+            id: number;
+            record: string;
+        }>;
+
         for (const d of documents) {
             const rec = JSON.parse(d.record) as DocumentRecord;
             const recBuf = MDBX_HELPERS.encodeJsonBuf(rec);
+
             ops.push({
                 dbi: MDBX_DBIS.DOCUMENTS,
                 op: MDBX_HELPERS.OP_PUT,
@@ -172,7 +194,11 @@ export async function migrateSqliteToMdbx(
             ops.push({
                 dbi: MDBX_DBIS.DOC_BY_ADDR,
                 op: MDBX_HELPERS.OP_PUT,
-                key: MDBX_HELPERS.docAddrKeyBuf(MDBX_HELPERS.addressKey(rec), rec.createdAt, rec.id),
+                key: MDBX_HELPERS.docAddrKeyBuf(
+                    MDBX_HELPERS.addressKey(rec),
+                    rec.createdAt,
+                    rec.id,
+                ),
                 value: MDBX_HELPERS.u64be(rec.id),
             });
             ops.push({
@@ -192,12 +218,14 @@ export async function migrateSqliteToMdbx(
             version: number;
             content: string;
         }>;
+
         for (const r of revisions) {
             const parsed = JSON.parse(r.content) as JsonValue;
             const content =
                 r.kind === "base"
                     ? ({ kind: "base", version: r.version, value: parsed as JsonObject } as const)
                     : ({ kind: "delta", version: r.version, ops: parsed as never } as const);
+
             ops.push({
                 dbi: MDBX_DBIS.DOC_REVS,
                 op: MDBX_HELPERS.OP_PUT,

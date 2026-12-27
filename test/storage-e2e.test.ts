@@ -22,9 +22,11 @@ import type { StorageBackend } from "../src/server/storage/index.ts";
 
 const route: FauxResponseStep = (ctx) => {
     const { role, text } = lastText(ctx as never);
+
     if (role === "toolResult") {
         return fauxAssistantMessage([fauxText(`done tool: ${text.slice(0, 60)}`)]);
     }
+
     if (text.includes("make-artifact")) {
         return fauxAssistantMessage(
             [
@@ -38,6 +40,7 @@ const route: FauxResponseStep = (ctx) => {
             { stopReason: "toolUse" },
         );
     }
+
     return fauxAssistantMessage([fauxText(`reply: ${text}`)]);
 };
 
@@ -46,9 +49,14 @@ after(() => {
 });
 
 describe("PocketApp end-to-end storage backends", () => {
-    for (const backend of ["sqlite", "sqlite-group", "mdbx"] as const satisfies readonly StorageBackend[]) {
+    for (const backend of [
+        "sqlite",
+        "sqlite-group",
+        "mdbx",
+    ] as const satisfies readonly StorageBackend[]) {
         it(`persists sessions and tool calls across restart on ${backend}`, async () => {
             const dataDir = join(root, `e2e-${backend}`);
+
             mkdirSync(dataDir, { recursive: true });
 
             const model1 = scriptedModel(route);
@@ -57,6 +65,7 @@ describe("PocketApp end-to-end storage backends", () => {
             });
             let sessionId: Awaited<ReturnType<typeof newSession>>;
             let textsBefore: string[];
+
             try {
                 sessionId = await newSession(app1);
                 await say(app1, sessionId, `hello-${backend}`);
@@ -79,13 +88,16 @@ describe("PocketApp end-to-end storage backends", () => {
             const app2 = await openApp(model2, dataDir, undefined, undefined, {
                 storageBackend: backend,
             });
+
             try {
                 const textsAfter = await modelTexts(app2, sessionId);
+
                 assert.deepStrictEqual(textsAfter, textsBefore);
 
                 // Continue chatting after restart
                 await say(app2, sessionId, `after-restart-${backend}`);
                 const textsFinal = await modelTexts(app2, sessionId);
+
                 assert.ok(textsFinal.some((t) => t.includes(`reply: after-restart-${backend}`)));
             } finally {
                 await app2.close();
@@ -95,6 +107,7 @@ describe("PocketApp end-to-end storage backends", () => {
 
     it("migrates a real PocketApp pocket.sqlite to pocket.mdbx and resumes seamlessly", async () => {
         const dataDir = join(root, "e2e-migrate");
+
         mkdirSync(dataDir, { recursive: true });
 
         const model1 = scriptedModel(route);
@@ -105,6 +118,7 @@ describe("PocketApp end-to-end storage backends", () => {
         let s2: Awaited<ReturnType<typeof newSession>>;
         let s1Before: string[];
         let s2Before: string[];
+
         try {
             s1 = await newSession(app1);
             s2 = await newSession(app1);
@@ -121,6 +135,7 @@ describe("PocketApp end-to-end storage backends", () => {
             join(dataDir, "pocket.sqlite"),
             join(dataDir, "pocket.mdbx"),
         );
+
         assert.ok(summary.conversations >= 2);
         assert.ok(summary.entries >= 6);
 
@@ -128,6 +143,7 @@ describe("PocketApp end-to-end storage backends", () => {
         const app2 = await openApp(model2, dataDir, undefined, undefined, {
             storageBackend: "mdbx",
         });
+
         try {
             assert.deepStrictEqual(await modelTexts(app2, s1), s1Before);
             assert.deepStrictEqual(await modelTexts(app2, s2), s2Before);
@@ -135,6 +151,7 @@ describe("PocketApp end-to-end storage backends", () => {
             // New writes on migrated MDBX continue cleanly without ID/seq collisions
             await say(app2, s2, "post-migration turn");
             const s2After = await modelTexts(app2, s2);
+
             assert.ok(s2After.some((t) => t.includes("reply: post-migration turn")));
         } finally {
             await app2.close();
@@ -144,25 +161,32 @@ describe("PocketApp end-to-end storage backends", () => {
     for (const backend of ["sqlite-group", "mdbx"] as const satisfies readonly StorageBackend[]) {
         it(`handles 10 concurrent sessions writing simultaneously on ${backend}`, async () => {
             const dataDir = join(root, `e2e-concurrent-${backend}`);
+
             mkdirSync(dataDir, { recursive: true });
 
             const model = scriptedModel(route);
             const app = await openApp(model, dataDir, undefined, undefined, {
                 storageBackend: backend,
             });
+
             try {
                 const sessions = await Promise.all(
                     Array.from({ length: 10 }, () => newSession(app)),
                 );
+
                 await Promise.all(
                     sessions.map((id, i) => say(app, id, `make-artifact-concurrent-${i}`)),
                 );
+
                 for (const id of sessions) {
                     const texts = await modelTexts(app, id);
+
                     assert.ok(texts.some((t) => t.includes("done tool:")));
                 }
+
                 // Verify storage still answers reads cleanly
                 const conv = await app.harness.conversation(sessions[0]!, context);
+
                 assert.ok(conv !== undefined);
             } finally {
                 await app.close();

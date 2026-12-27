@@ -35,28 +35,29 @@ Moving commits off the Node.js main thread with **async group commit** (coalesci
 - **`--storage sqlite-group` is the zero-migration drop-in win:** Works directly on an existing `pocket.sqlite` file with no native addon build and no migration step, delivering **4.2× higher durable throughput** than `sqlite-full` and **59× lower event-loop p99 stalls** (`11.8 ms`).
 - **Multi-process tail latency (`P = 8` writer processes):** `sqlite-full` suffers **738 ms p99 / 3,570 ms max** write stalls from SQLite WAL lock polling and checkpoint contention. `mdbx` eliminates the tail cliff completely (**65.8 ms p99 / 74.2 ms max** — **11.2× lower p99, 48× lower max**), using `mdbx.lck`'s kernel futex FIFO mutex.
 - **Honest trade-off (`filtered task scan`):** `MdbxStorage.scanTasks` currently scans the `tasks` DBI in JS for multi-predicate filters (`kind + status + background`), taking `1,515 µs` on 300 tasks vs `62 µs` in SQLite. Adding a composite task-filter index DBI would close that gap if task counts grow large.
-- **ColdStore note:** `PI_POCKET_COLD_STORE_URL` currently accesses SQLite directly on the main-thread connection; when `--storage mdbx` or `--storage sqlite-group` is selected, cold-store is safely disabled with a startup log message.
+- **Default backend (`sqlite-group`) & ColdStore support:** `sqlite-group` is now the default backend for Pi Pocket. It exposes a worker-proxied `SqliteDatabase` serialized with Durable commits, so `ColdStore` (`PI_POCKET_COLD_STORE_URL`, 33/33 tests) works identically on `sqlite-group` with zero migration and zero native dependencies. Use `--storage sqlite` to fall back to the legacy main-thread `NORMAL` connection.
+- **ColdStore note for `mdbx`:** `PI_POCKET_COLD_STORE_URL` currently accesses SQLite directly; when the optional `--storage mdbx` / `--storage mdbx-nometasync` backend is selected, cold-store is safely disabled with a startup log message.
 
 ---
 
-## Quick Start: Try It Immediately on Pi Pocket
+## Quick Start: Using It on Pi Pocket
 
-### Option 1: Zero-migration drop-in (`sqlite-group`)
-Uses your existing `pocket.sqlite` directly with `PRAGMA synchronous = FULL` + off-thread group commit + unblocked WAL reader:
+### Default: Off-thread group-commit SQLite (`sqlite-group`, default)
+Uses your existing `pocket.sqlite` directly with `PRAGMA synchronous = FULL` + off-thread group commit + unblocked WAL reader + full `ColdStore` support:
 ```bash
-pi-pocket --storage sqlite-group
-# or via environment variable:
-PI_POCKET_STORAGE=sqlite-group pi-pocket
+pi-pocket
+# Legacy fallback (main-thread WAL NORMAL):
+pi-pocket --storage sqlite
 ```
 
-### Option 2: Native `libmdbx` (`mdbx` or `mdbx-nometasync`)
+### Optional: Native `libmdbx` (`mdbx` or `mdbx-nometasync`)
 1. Build the native Node N-API addon (fetches and builds `Mithril-mine/libmdbx` `stable` release automatically if not already cached):
    ```bash
    ./native/mdbx-node/build.sh
    ```
 2. Migrate your existing `pocket.sqlite` into `pocket.mdbx` (read-only on `pocket.sqlite`, leaves the original untouched as backup):
    ```bash
-   pi-pocket --migrate-to-mdbx --data ~/.pi-pocket
+   node src/server/main.ts --migrate-to-mdbx --data ~/.pi-pocket
    ```
 3. Launch Pi Pocket on `libmdbx`:
    ```bash
