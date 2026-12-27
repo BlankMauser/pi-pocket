@@ -1292,8 +1292,13 @@ test("with a time in use, a conversation just used is not taken, counted from th
         );
         assert.ok((used.skipped["used just now"] ?? 0) >= 1);
         await new Promise((resolve) => setTimeout(resolve, 1_100));
-        await other.cold.pass({ ageMs: 0, limit: 1000 });
-        assert.equal(other.cold.isCold(id), true);
+        const archived = await other.cold.pass({ ageMs: 0, limit: 1000 });
+
+        assert.equal(
+            other.cold.isCold(id),
+            true,
+            `expected cold after inUseMs: ${JSON.stringify(archived)}`,
+        );
 
         // A restore that takes longer than the time in use.
         slow.pageDelay = 1_500;

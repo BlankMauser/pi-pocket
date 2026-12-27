@@ -1145,37 +1145,54 @@ export class ColdStore {
                 ),
             );
 
-        // Every fork up to here is in `forked`; `#stillQuiet` looks only past it.
-        this.#forksSeenTo = Number(
-            (
-                reader.prepare(`SELECT coalesce(max(id), 0) AS id FROM conversations`).get() as {
-                    id: number;
-                }
-            ).id,
-        );
-        // Conversations forked from another (`ConversationRecord.parent`): the fork reads its parent's rows.
-        const forked = ids(
-            `SELECT DISTINCT json_extract(record, '$.parent.conversationId') AS id FROM conversations
-                WHERE json_extract(record, '$.parent') IS NOT NULL`,
-        );
-        // A reporter that has not ended: it may still send to the subagent, or read its answer (`subagents.ts`).
-        const reporting = ids(
-            `SELECT json_extract(record, '$.input.conversationId') AS id FROM tasks
-                WHERE kind = ? AND status IN ${LIVE_TASK}`,
-            REPORTER,
-        );
-        const working = ids(
-            `SELECT DISTINCT conversation_id AS id FROM tasks WHERE status IN ${LIVE_TASK}`,
-        );
-        const waiting = ids(
-            `SELECT DISTINCT conversation_id AS id FROM submissions WHERE status IN ('queued', 'placed')`,
-        );
-        const owned = reader
-            .prepare(
-                `SELECT id, owner_conversation_id AS owner FROM conversations
-                    WHERE owner_conversation_id IS NOT NULL ORDER BY id`,
-            )
-            .all() as { id: number; owner: number }[];
+        // Read all metadata sets from one consistent WAL snapshot so concurrent off-thread commits cannot
+        // skew `owned` against `reporting`/`working`/`waiting`/`forked`/`#forksSeenTo`.
+        let forked: Set<number>;
+        let reporting: Set<number>;
+        let working: Set<number>;
+        let waiting: Set<number>;
+        let owned: { id: number; owner: number }[];
+
+        reader.exec("BEGIN");
+
+        try {
+            // Every fork up to here is in `forked`; `#stillQuiet` looks only past it.
+            this.#forksSeenTo = Number(
+                (
+                    reader
+                        .prepare(`SELECT coalesce(max(id), 0) AS id FROM conversations`)
+                        .get() as {
+                        id: number;
+                    }
+                ).id,
+            );
+            // Conversations forked from another (`ConversationRecord.parent`): the fork reads its parent's rows.
+            forked = ids(
+                `SELECT DISTINCT json_extract(record, '$.parent.conversationId') AS id FROM conversations
+                    WHERE json_extract(record, '$.parent') IS NOT NULL`,
+            );
+            // A reporter that has not ended: it may still send to the subagent, or read its answer (`subagents.ts`).
+            reporting = ids(
+                `SELECT json_extract(record, '$.input.conversationId') AS id FROM tasks
+                    WHERE kind = ? AND status IN ${LIVE_TASK}`,
+                REPORTER,
+            );
+            working = ids(
+                `SELECT DISTINCT conversation_id AS id FROM tasks WHERE status IN ${LIVE_TASK}`,
+            );
+            waiting = ids(
+                `SELECT DISTINCT conversation_id AS id FROM submissions WHERE status IN ('queued', 'placed')`,
+            );
+            owned = reader
+                .prepare(
+                    `SELECT id, owner_conversation_id AS owner FROM conversations
+                        WHERE owner_conversation_id IS NOT NULL ORDER BY id`,
+                )
+                .all() as { id: number; owner: number }[];
+        } finally {
+            reader.exec("COMMIT");
+        }
+
         const newest = reader.prepare(
             `SELECT (SELECT max(json_extract(m.value, '$.timestamp')) FROM json_each(e.record, '$.model') AS m) AS at
                 FROM entries AS e WHERE e.conversation_id = ? ORDER BY e.id DESC LIMIT 8`,

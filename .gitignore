@@ -15,3 +15,8 @@ result-*
 
 # What `npm pack` makes.
 /*.tgz
+
+# Compiled native libmdbx Node addon & local libmdbx build cache.
+native/mdbx-node/*.node
+native/mdbx-node/.libmdbx-src/
+

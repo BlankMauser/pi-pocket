@@ -56,6 +56,13 @@ import { RoutedBrowsers as Browsers } from "./remote-browser.ts";
 import type { BrowserState } from "./browser/page.ts";
 import { Collab, REACTIONS } from "./collab.ts";
 import { ColdStore, coldStoreFromEnv, type ColdOptions } from "./cold-store.ts";
+import {
+    GroupCommitSqliteStorage,
+    MdbxStorage,
+    mdbxVersion,
+    parseStorageBackend,
+    type StorageBackend,
+} from "./storage/index.ts";
 import { Commands } from "./commands.ts";
 import { ExtensionSessions } from "./extension-sessions.ts";
 import { LinkedSessions } from "./linked-sessions.ts";
@@ -125,6 +132,7 @@ import { BASE_THEME, Themes } from "./themes.ts";
 import { THEME_ID } from "./themes/format.ts";
 import { LimitGate, type LimitTuning } from "./limit-gate.ts";
 import { CacheKeeper } from "./cache-keeper.ts";
+import { installPayloadGuard, parseMaxRequestBytes } from "./payload-guard.ts";
 import { measureModelStreams } from "./timing.ts";
 import { Providers } from "./providers.ts";
 import { CustomProviders } from "./custom-providers.ts";
@@ -378,6 +386,13 @@ export interface OpenOptions {
      * (`PI_POCKET_COLD_STORE_URL`); null is none. Tests give a fake one.
      */
     coldStore?: ColdOptions | null;
+    /** Storage engine backend (`--storage` / `PI_POCKET_STORAGE`). Defaults to `sqlite`. */
+    storageBackend?: StorageBackend;
+    /**
+     * Outbound model request serialized payload ceiling in bytes (`PI_POCKET_MAX_REQUEST_BYTES`).
+     * Undefined uses `DEFAULT_MAX_REQUEST_BYTES` capped by `model.inputLimits.maxRequestBytes`.
+     */
+    maxRequestBytes?: number;
 }
 
 export class PocketApp {
@@ -533,12 +548,22 @@ export class PocketApp {
      */
     readonly #modelProviders = new Map<string, { token: symbol; config: ProviderConfig }[]>();
     readonly #home: string;
+    readonly #storageBackend: StorageBackend;
+    readonly #maxRequestBytes: number | undefined;
+    #storageStats:
+        (() => { syncs: number; groupCommits: number; batchesCommitted: number }) | undefined;
     /** The clock durable work runs by. */
     readonly now: () => number;
+
+    storageStats(): { syncs: number; groupCommits: number; batchesCommitted: number } | undefined {
+        return this.#storageStats?.();
+    }
 
     private constructor(options: OpenOptions) {
         this.#configureModels = options.configureModels;
         this.#home = options.home ?? (process.env.HOME || homedir());
+        this.#storageBackend =
+            options.storageBackend ?? parseStorageBackend(process.env.PI_POCKET_STORAGE);
         this.now = options.now ?? Date.now;
         this.dataDir = options.dataDir;
         this.defaultCwd = options.defaultCwd;
@@ -562,6 +587,11 @@ export class PocketApp {
         this.config = new ConfigStore(options.dataDir);
         this.#lockFile = join(options.dataDir, "harness.lock");
         this.#log = options.log ?? ((line) => console.log(line));
+        this.#maxRequestBytes =
+            options.maxRequestBytes ??
+            parseMaxRequestBytes(process.env.PI_POCKET_MAX_REQUEST_BYTES, (line) =>
+                this.#log(line),
+            );
         // Now, before anything starts a child process: the key leaves this process's environment as it is read.
         this.#coldOptions =
             options.coldStore !== undefined
@@ -893,8 +923,13 @@ export class PocketApp {
         measureModelStreams(this.models);
         // Outside the timing wrapper: each attempt is timed on its own, not the wait before it.
         this.limits.install(this.models);
-        // Outermost: it sees each real request finish, and replays it through the wrappers below.
+        // Sees each real request finish, and replays it through the wrappers below.
         this.cacheKeeper.install(this.models);
+        // Outermost: bounds outbound request payload bytes before CacheKeeper retains context or LimitGate retries.
+        installPayloadGuard(this.models, {
+            ...(this.#maxRequestBytes === undefined ? {} : { maxBytes: this.#maxRequestBytes }),
+            log: (line) => this.#log(line),
+        });
         await this.models.getAvailable().catch(() => []);
         this.providers.watchConfig();
 
@@ -1069,15 +1104,54 @@ export class PocketApp {
         await this.#themeDefaultStillHere();
         await this.loader.loadAll();
 
-        const path = join(this.dataDir, "pocket.sqlite");
-        // As `openNodeSqliteStorage` opens it, keeping the database: the cold store writes on the same connection.
-        const database = await openNodeSqliteDatabase(path);
-        const storage = await SqliteStorage.open(database);
-        // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
-        const watched = this.cold.guard(storage);
+        let storage: Storage;
+        let watched: Storage;
 
-        this.#openingStorage = watched;
-        await this.cold.open(database, path, this.#coldOptions);
+        if (this.#storageBackend === "mdbx" || this.#storageBackend === "mdbx-nometasync") {
+            const syncMode = this.#storageBackend === "mdbx-nometasync" ? "nometasync" : "durable";
+            const mdbxDir = join(this.dataDir, "pocket.mdbx");
+            const mdbx = await MdbxStorage.open(mdbxDir, { syncMode });
+
+            storage = mdbx;
+            this.#storageStats = () => mdbx.stats();
+            watched = storage;
+            this.#openingStorage = watched;
+            this.#log(
+                `Storage: ${this.#storageBackend} (libmdbx ${mdbxVersion()}, ${syncMode}, off-thread group commit) at ${mdbxDir}`,
+            );
+
+            if (this.#coldOptions !== undefined) {
+                this.#log(
+                    "Cold store is disabled with --storage mdbx (cold store currently reads SQLite directly).",
+                );
+            }
+        } else if (this.#storageBackend === "sqlite-group") {
+            const path = join(this.dataDir, "pocket.sqlite");
+            const sqg = await GroupCommitSqliteStorage.open(path, { syncMode: "FULL" });
+
+            storage = sqg;
+            this.#storageStats = () => sqg.stats();
+            // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
+            watched = this.cold.guard(storage);
+            this.#openingStorage = watched;
+            await this.cold.open(sqg.database, path, this.#coldOptions);
+        } else {
+            const path = join(this.dataDir, "pocket.sqlite");
+            // As `openNodeSqliteStorage` opens it, keeping the database: the cold store writes on the same connection.
+            const database = await openNodeSqliteDatabase(path);
+
+            if (this.#storageBackend === "sqlite-full") {
+                await database.exec("PRAGMA synchronous = FULL");
+            }
+
+            storage = await SqliteStorage.open(database);
+            // Watched by the cold store: a path past `cold.warm` to a cold conversation's entries brings them back.
+            watched = this.cold.guard(storage);
+
+            this.#openingStorage = watched;
+            await this.cold.open(database, path, this.#coldOptions);
+        }
+
         this.harness = await Harness.open(
             watched,
             {
