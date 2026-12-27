@@ -132,6 +132,7 @@ import { BASE_THEME, Themes } from "./themes.ts";
 import { THEME_ID } from "./themes/format.ts";
 import { LimitGate, type LimitTuning } from "./limit-gate.ts";
 import { CacheKeeper } from "./cache-keeper.ts";
+import { installPayloadGuard, parseMaxRequestBytes } from "./payload-guard.ts";
 import { measureModelStreams } from "./timing.ts";
 import { Providers } from "./providers.ts";
 import { CustomProviders } from "./custom-providers.ts";
@@ -387,6 +388,11 @@ export interface OpenOptions {
     coldStore?: ColdOptions | null;
     /** Storage engine backend (`--storage` / `PI_POCKET_STORAGE`). Defaults to `sqlite`. */
     storageBackend?: StorageBackend;
+    /**
+     * Outbound model request serialized payload ceiling in bytes (`PI_POCKET_MAX_REQUEST_BYTES`).
+     * Undefined uses `DEFAULT_MAX_REQUEST_BYTES` capped by `model.inputLimits.maxRequestBytes`.
+     */
+    maxRequestBytes?: number;
 }
 
 export class PocketApp {
@@ -543,6 +549,7 @@ export class PocketApp {
     readonly #modelProviders = new Map<string, { token: symbol; config: ProviderConfig }[]>();
     readonly #home: string;
     readonly #storageBackend: StorageBackend;
+    readonly #maxRequestBytes: number | undefined;
     #storageStats:
         (() => { syncs: number; groupCommits: number; batchesCommitted: number }) | undefined;
     /** The clock durable work runs by. */
@@ -580,6 +587,11 @@ export class PocketApp {
         this.config = new ConfigStore(options.dataDir);
         this.#lockFile = join(options.dataDir, "harness.lock");
         this.#log = options.log ?? ((line) => console.log(line));
+        this.#maxRequestBytes =
+            options.maxRequestBytes ??
+            parseMaxRequestBytes(process.env.PI_POCKET_MAX_REQUEST_BYTES, (line) =>
+                this.#log(line),
+            );
         // Now, before anything starts a child process: the key leaves this process's environment as it is read.
         this.#coldOptions =
             options.coldStore !== undefined
@@ -911,8 +923,13 @@ export class PocketApp {
         measureModelStreams(this.models);
         // Outside the timing wrapper: each attempt is timed on its own, not the wait before it.
         this.limits.install(this.models);
-        // Outermost: it sees each real request finish, and replays it through the wrappers below.
+        // Sees each real request finish, and replays it through the wrappers below.
         this.cacheKeeper.install(this.models);
+        // Outermost: bounds outbound request payload bytes before CacheKeeper retains context or LimitGate retries.
+        installPayloadGuard(this.models, {
+            ...(this.#maxRequestBytes === undefined ? {} : { maxBytes: this.#maxRequestBytes }),
+            log: (line) => this.#log(line),
+        });
         await this.models.getAvailable().catch(() => []);
         this.providers.watchConfig();
 
