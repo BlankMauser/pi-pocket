@@ -280,6 +280,58 @@ test("exactJsonStringBytes and truncateHeadTailJsonBytes handle escapes, UTF-8, 
     const truncatedCtrl = truncateHeadTailJsonBytes(controlWall, 512, 20_000, "tool output");
 
     assert.ok(exactJsonStringBytes(truncatedCtrl) <= 512);
+
+    // Regression: 1 MiB unit boundary where formatBytes(1_048_576) = "1.0 MB" (6 B)
+    // but formatBytes(omitted < 1 MiB) = "1023.6 KB" / "1024.0 KB" (9 B).
+    for (const size of [1024, 1_048_575, 1_048_576, 1_048_577, 1_048_700]) {
+        const wall = "a".repeat(size);
+
+        for (const budget of [512, 256, 180, 64]) {
+            const out = truncateHeadTailJsonBytes(wall, budget, size, "tool output");
+            const actual = exactJsonStringBytes(out);
+
+            assert.ok(
+                actual <= budget,
+                `size=${size} budget=${budget} produced ${actual} JSON bytes`,
+            );
+        }
+    }
+});
+
+test("Phase 1 skips tiny images that would not save bytes when pruning strictly for byte budget", () => {
+    const tiny = "AAAA";
+    const big = "B".repeat(20_000);
+    const ctx: Context = deepFreeze({
+        messages: [
+            { role: "system", content: "System", timestamp: 0 },
+            {
+                role: "user",
+                content: [
+                    { type: "image", mimeType: "image/png", data: tiny },
+                    { type: "image", mimeType: "image/png", data: big },
+                ],
+                timestamp: 1,
+            },
+        ],
+    });
+    const report = guardContextPayload(baseModel, ctx, { maxBytes: 4000 });
+
+    assert.equal(report.pruned, true);
+    assert.equal(report.imagesPruned, 1);
+    assert.ok(Buffer.byteLength(JSON.stringify(report.context), "utf8") <= 4000);
+
+    const blocks = (report.context.messages[1] as UserMessage).content as {
+        type: string;
+        data?: string;
+    }[];
+
+    assert.equal(
+        blocks[0]!.type,
+        "image",
+        "tiny image must stay intact when placeholder is larger",
+    );
+    assert.equal(blocks[0]!.data, tiny);
+    assert.equal(blocks[1]!.type, "text", "large image must be replaced by placeholder");
 });
 
 test("normal small requests take the fast path with zero mutation and identical object reference", () => {

@@ -904,8 +904,14 @@ export function truncateHeadTailJsonBytes(
         return Buffer.from(shortMarker.slice(0, end), "utf8").toString("utf8");
     }
 
-    // Reserve space for the full marker using the upper-bound omitted count (`originalUtf8Bytes`).
-    const fullMarkerTemplate = `\n\n[... truncated ${formatBytes(originalUtf8Bytes)} (${originalUtf8Bytes} bytes) of ${formatBytes(originalUtf8Bytes)} (${originalUtf8Bytes} bytes) ${label} to fit request size limit ...]\n\n`;
+    // Reserve space for the full marker using worst-case formatted width: `formatBytes(1 MiB)` is
+    // "1.0 MB" (6 bytes), while `formatBytes(1 MiB - 1)` is "1024.0 KB" (9 bytes).
+    const origFormatted = formatBytes(originalUtf8Bytes);
+    const worstOmittedFormatted =
+        originalUtf8Bytes >= 1024 * 1024 && origFormatted.length < "1024.0 KB".length
+            ? "1024.0 KB"
+            : origFormatted;
+    const fullMarkerTemplate = `\n\n[... truncated ${worstOmittedFormatted} (${originalUtf8Bytes} bytes) of ${origFormatted} (${originalUtf8Bytes} bytes) ${label} to fit request size limit ...]\n\n`;
     const useFullMarker = exactJsonStringBytes(fullMarkerTemplate) + 32 <= budget;
     const markerContentBudget = useFullMarker
         ? exactJsonStringBytes(fullMarkerTemplate) - 2
@@ -962,17 +968,32 @@ export function truncateHeadTailJsonBytes(
         }
     }
 
-    const keptUtf8 =
-        Buffer.byteLength(text.slice(0, headEnd), "utf8") +
-        Buffer.byteLength(text.slice(tailStart), "utf8");
-    const omittedBytes = Math.max(0, originalUtf8Bytes - keptUtf8);
-    const marker = useFullMarker
-        ? `\n\n[... truncated ${formatBytes(omittedBytes)} (${omittedBytes} bytes) of ${formatBytes(originalUtf8Bytes)} (${originalUtf8Bytes} bytes) ${label} to fit request size limit ...]\n\n`
-        : shortMarker;
+    const buildAssembled = () => {
+        const keptUtf8 =
+            Buffer.byteLength(text.slice(0, headEnd), "utf8") +
+            Buffer.byteLength(text.slice(tailStart), "utf8");
+        const omittedBytes = Math.max(0, originalUtf8Bytes - keptUtf8);
+        const marker = useFullMarker
+            ? `\n\n[... truncated ${formatBytes(omittedBytes)} (${omittedBytes} bytes) of ${origFormatted} (${originalUtf8Bytes} bytes) ${label} to fit request size limit ...]\n\n`
+            : shortMarker;
+
+        return `${text.slice(0, headEnd)}${marker}${text.slice(tailStart)}`;
+    };
+
+    let assembled = buildAssembled();
+
+    // Defensive postcondition guarantee: trim head/tail by code point if marker formatting ever grew.
+    while (exactJsonStringBytes(assembled) > budget && (headEnd > 0 || tailStart < text.length)) {
+        if (headEnd > 0) {
+            headEnd -= jsonCodePointBytesBackward(text, headEnd, 0).units;
+        } else {
+            tailStart += jsonCodePointBytesForward(text, tailStart).units;
+        }
+
+        assembled = buildAssembled();
+    }
 
     // Flatten via Buffer round-trip so V8 releases any SlicedString/ConsString reference to `text`.
-    const assembled = `${text.slice(0, headEnd)}${marker}${text.slice(tailStart)}`;
-
     return Buffer.from(assembled, "utf8").toString("utf8");
 }
 
@@ -1569,6 +1590,10 @@ function pruneContextPass<TContext extends Context>(
         const replacement: TextContent = { type: "text", text };
         const newWireBytes = TEXT_BLOCK_FRAME_BYTES + exactJsonStringBytes(text);
         const delta = candidate.wireBytes - newWireBytes;
+
+        if (delta <= 0 && remainingImages <= limitImages) {
+            continue;
+        }
 
         recordBlockEdit(candidate.msgIdx, candidate.blockIdx, replacement, delta);
         remainingImages -= 1;
